@@ -86,7 +86,9 @@ pub fn play_with_observer<E>(
 ) -> Result<ResultKind, E> {
     let mut g=duel_game(seed,Opponent::Frozen);
     let mut s=DuelState::new(seed,Opponent::Frozen,&g);
+    let mut weapons = weapons::Weapons::new(2);
     loop {
+        weapons.prepare(&mut g, s.frames);
         let (tanks,bullets)=snapshot(&g);
         let obs = |seat| observation(&g, s.frames, seat, &tanks, &bullets);
         if let Some(observe) = observe.as_deref_mut() {
@@ -99,7 +101,7 @@ pub fn play_with_observer<E>(
         apply_duel_action(&mut g,0,aa.0);
         s.record_action(aa.0);
         s.before_step_with(&mut g,Some(bb.0));
-        let events=g.step();
+        let events = weapons.step(&mut g, s.frames);
         let result = match duel_settle(&g, &mut s, &events).outcome {
             Outcome::Running => continue,
             Outcome::Win => ResultKind::Seat0,
@@ -132,6 +134,7 @@ where A:FnMut()->Box<dyn Bot>, B:FnMut()->Box<dyn Bot> {
 }
 pub mod bots;
 pub mod melee;
+mod weapons;
 #[cfg(test)]
 mod tests {
     use super::*;

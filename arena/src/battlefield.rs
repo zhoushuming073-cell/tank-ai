@@ -1,22 +1,67 @@
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use tank_ai_arena::spectator::Frame;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::{Gdi::*, GdiPlus::*};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "TankArenaBattlefield";
-const BLUE: COLORREF = rgb(73, 199, 255);
-const AMBER: COLORREF = rgb(255, 168, 67);
-const COLORS: [COLORREF; 10] = [
-    BLUE, AMBER, rgb(120, 226, 141), rgb(233, 120, 247), rgb(243, 218, 106),
-    rgb(255, 111, 127), rgb(110, 233, 225), rgb(173, 177, 255),
-    rgb(195, 242, 127), rgb(250, 164, 186),
+const PAPER: u32 = 0xEAEAEA;
+const WALL: u32 = 0x2B2B2B;
+const BLACK: u32 = 0x000000;
+const WHITE: u32 = 0xFFFFFF;
+const CELL: f32 = 80.0;
+const SCORE_HEIGHT: i32 = 40;
+const EFFECT_DURATION: Duration = Duration::from_millis(500);
+const COLORS: [u32; 10] = [
+    0x4F87C7, 0xDC7C38, 0x599360, 0x9269B5, 0xD5AE4F,
+    0xCA5F63, 0x489C98, 0x766BAE, 0x96A749, 0xC87A9E,
 ];
 
-pub fn create(parent: HWND, [x, y, width, height]: [i32; 4]) -> Result<HWND> {
+pub const BACKGROUND: COLORREF = colorref(PAPER);
+
+pub struct GdiPlus(usize);
+
+impl GdiPlus {
+    pub fn start() -> Result<Self> {
+        let mut token = 0;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let status = unsafe { GdiplusStartup(&mut token, &input, null_mut()) };
+        ensure!(status == 0, "initialize vector renderer ({status})");
+        std::result::Result::Ok(Self(token))
+    }
+}
+
+impl Drop for GdiPlus {
+    fn drop(&mut self) {
+        unsafe { GdiplusShutdown(self.0) };
+    }
+}
+
+struct Player {
+    name: Vec<u16>,
+    score: u32,
+}
+
+struct Burst {
+    x: f64,
+    y: f64,
+    player: usize,
+    seed: u32,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct Scene {
+    frame: Option<Frame>,
+    players: Vec<Player>,
+    bursts: Vec<Burst>,
+}
+
+pub fn create(parent: HWND) -> Result<HWND> {
     let class: Vec<_> = CLASS.encode_utf16().chain([0]).collect();
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -29,28 +74,84 @@ pub fn create(parent: HWND, [x, y, width, height]: [i32; 4]) -> Result<HWND> {
         };
         ensure!(RegisterClassW(&definition) != 0, "register battlefield window");
         let window = CreateWindowExW(
-            0, class.as_ptr(), null(), WS_CHILD | WS_VISIBLE, x, y, width, height,
+            0, class.as_ptr(), null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
             parent, null_mut(), instance, null(),
         );
         ensure!(!window.is_null(), "create battlefield window");
-        Ok(window)
+        std::result::Result::Ok(window)
     }
 }
 
-pub fn show(window: HWND, frame: Option<Frame>) {
+pub fn roster(window: HWND, names: impl IntoIterator<Item = String>) {
     unsafe {
-        let next = frame.map(|frame| Box::into_raw(Box::new(frame)) as isize).unwrap_or(0);
-        let old = SetWindowLongPtrW(window, GWLP_USERDATA, next) as *mut Frame;
-        if !old.is_null() {
-            drop(Box::from_raw(old));
+        if let Some(scene) = state(window) {
+            scene.frame = None;
+            scene.bursts.clear();
+            scene.players = names.into_iter().map(|name| Player {
+                name: name.encode_utf16().collect(),
+                score: 0,
+            }).collect();
+            InvalidateRect(window, null(), 0);
         }
-        InvalidateRect(window, null(), 0);
     }
+}
+
+pub fn scores(window: HWND, points: &[u32]) {
+    unsafe {
+        if let Some(scene) = state(window) {
+            for (player, &score) in scene.players.iter_mut().zip(points) {
+                player.score = score;
+            }
+            InvalidateRect(window, null(), 0);
+        }
+    }
+}
+
+pub fn show(window: HWND, frame: Frame) {
+    unsafe {
+        if let Some(scene) = state(window) {
+            if let Some(previous) = scene.frame.as_ref().filter(|prev| prev.game == frame.game) {
+                let now = Instant::now();
+                for (seat, (before, after)) in previous.tanks.iter().zip(&frame.tanks).enumerate() {
+                    if before.alive && !after.alive {
+                        scene.bursts.push(Burst {
+                            x: after.x,
+                            y: after.y,
+                            player: player_index(&frame, seat),
+                            seed: frame.tick.wrapping_mul(17).wrapping_add(seat as u32),
+                            started: now,
+                        });
+                    }
+                }
+            } else {
+                scene.bursts.clear();
+            }
+            scene.frame = Some(frame);
+            InvalidateRect(window, null(), 0);
+        }
+    }
+}
+
+pub fn animate(window: HWND) {
+    unsafe {
+        if let Some(scene) = state(window).filter(|scene| !scene.bursts.is_empty()) {
+            scene.bursts.retain(|burst| burst.started.elapsed() < EFFECT_DURATION);
+            InvalidateRect(window, null(), 0);
+        }
+    }
+}
+
+unsafe fn state<'a>(window: HWND) -> Option<&'a mut Scene> {
+    unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Scene).as_mut() }
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match message {
+            WM_CREATE => {
+                SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(Scene::default())) as isize);
+                return 0;
+            }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
@@ -63,7 +164,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 render(window, w as HDC);
                 return 0;
             }
-            WM_NCDESTROY => show(window, None),
+            WM_NCDESTROY => {
+                let scene = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut Scene;
+                if !scene.is_null() {
+                    drop(Box::from_raw(scene));
+                }
+            }
             _ => {}
         }
         DefWindowProcW(window, message, w, l)
@@ -84,8 +190,9 @@ unsafe fn render(window: HWND, target: HDC) {
         let bitmap = CreateCompatibleBitmap(target, bounds.right, bounds.bottom);
         if !bitmap.is_null() {
             let previous = SelectObject(memory, bitmap);
-            let frame = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Frame).as_ref();
-            draw(memory, bounds, frame);
+            if let Some(scene) = state(window) {
+                draw(memory, bounds, scene);
+            }
             BitBlt(target, 0, 0, bounds.right, bounds.bottom, memory, 0, 0, SRCCOPY);
             SelectObject(memory, previous);
             DeleteObject(bitmap);
@@ -94,102 +201,228 @@ unsafe fn render(window: HWND, target: HDC) {
     }
 }
 
-unsafe fn draw(dc: HDC, bounds: RECT, frame: Option<&Frame>) {
+unsafe fn draw(dc: HDC, bounds: RECT, scene: &Scene) {
     unsafe {
-        let brush = GetStockObject(DC_BRUSH);
-        SelectObject(dc, brush);
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        SetDCBrushColor(dc, rgb(13, 23, 32));
-        FillRect(dc, &bounds, brush as HBRUSH);
+        let background = GetStockObject(DC_BRUSH) as HBRUSH;
+        SetDCBrushColor(dc, BACKGROUND);
+        FillRect(dc, &bounds, background);
 
-        let Some(frame) = frame else {
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, rgb(169, 185, 198));
-            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            let text: Vec<_> = "选择双方选手后，点击「开始比赛」".encode_utf16().collect();
-            let mut area = bounds;
-            DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut area,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            return;
-        };
+        let Some(paint) = Paint::new(dc) else { return; };
+        let mut labels = Vec::new();
+        if let Some(frame) = &scene.frame {
+            let map_height = (bounds.bottom - SCORE_HEIGHT - 34).max(1) as f32;
+            let map_width = (bounds.right - 32).max(1) as f32;
+            let scale = (map_width / frame.width as f32)
+                .min(map_height / frame.height as f32)
+                .min(CELL / frame.cell as f32);
+            let size = scale * frame.cell as f32 / CELL;
+            let left = (bounds.right as f32 - frame.width as f32 * scale) / 2.0;
+            let top = 20.0 + (map_height - frame.height as f32 * scale) / 2.0;
+            let at = |x: f64, y: f64| [left + x as f32 * scale, top + y as f32 * scale];
 
-        let zoom = ((bounds.right as f64 - 48.0) / frame.width)
-            .min((bounds.bottom as f64 - 48.0) / frame.height);
-        let left = (bounds.right as f64 - frame.width * zoom) / 2.0;
-        let top = (bounds.bottom as f64 - frame.height * zoom) / 2.0;
-        let point = |x: f64, y: f64| POINT {
-            x: (left + x * zoom).round() as i32,
-            y: (top + y * zoom).round() as i32,
-        };
-        let rect = |x0, y0, x1, y1, color| {
-            let a = point(x0, y0);
-            let b = point(x1, y1);
-            SetDCBrushColor(dc, color);
-            Rectangle(dc, a.x, a.y, b.x.max(a.x + 1), b.y.max(a.y + 1));
-        };
-        let circle = |x, y, radius: f64, color| {
-            let p = point(x, y);
-            let r = (radius * zoom).round().max(1.0) as i32;
-            SetDCBrushColor(dc, color);
-            Ellipse(dc, p.x - r, p.y - r, p.x + r + 1, p.y + r + 1);
-        };
-        let side_color = |seat: usize| COLORS[if frame.swapped { 1 - seat } else { seat }];
+            paint.pen(WALL, 5.0);
+            GdipSetPenStartCap(paint.pen, LineCapSquare);
+            GdipSetPenEndCap(paint.pen, LineCapSquare);
+            for &[x0, y0, x1, y1] in &frame.walls {
+                let [x0, y0] = at(x0, y0);
+                let [x1, y1] = at(x1, y1);
+                GdipDrawLine(paint.graphics, paint.pen, x0, y0, x1, y1);
+            }
 
-        rect(0.0, 0.0, frame.width, frame.height, rgb(24, 38, 48));
-        for row in 0..(frame.height / frame.cell).round() as usize {
-            for col in 0..(frame.width / frame.cell).round() as usize {
-                let x = col as f64 * frame.cell;
-                let y = row as f64 * frame.cell;
-                if (row + col) % 2 == 0 {
-                    rect(x, y, x + frame.cell, y + frame.cell, rgb(27, 43, 54));
+            for (seat, tank) in frame.tanks.iter().enumerate().filter(|(_, tank)| tank.alive) {
+                let player = player_index(frame, seat);
+                let [x, y] = at(tank.x, tank.y);
+                paint.tank(x, y, tank.rotation as f32, size, COLORS[player]);
+                let label_y = y - (23.0 * size).ceil() - 10.0;
+                let name = scene.players.get(player).map(|p| p.name.clone())
+                    .unwrap_or_else(|| (player + 1).to_string().encode_utf16().collect());
+                labels.push((x, label_y, name));
+            }
+
+            for bullet in &frame.bullets {
+                let [x, y] = at(bullet.x, bullet.y);
+                paint.circle(x, y, 3.5, argb(BLACK), false);
+            }
+
+            for burst in &scene.bursts {
+                let age = burst.started.elapsed().as_secs_f32() / EFFECT_DURATION.as_secs_f32();
+                if age >= 1.0 { continue; }
+                let [x, y] = at(burst.x, burst.y);
+                let alpha = ((1.0 - age) * 255.0).round() as u32;
+                for i in 0..18 {
+                    let angle = (i as f32 / 18.0 + burst.seed as f32 * 0.037) * std::f32::consts::TAU;
+                    let speed = 20.0 + (i * 13 % 29) as f32;
+                    let distance = 4.0 + speed * (1.0 - (1.0 - age).powi(2));
+                    let (sin, cos) = angle.sin_cos();
+                    let x = x + distance * cos;
+                    let y = y + distance * sin;
+                    let r = 1.1 + (i % 3) as f32 * 0.45;
+                    let color = (alpha << 24) | if i % 4 == 0 { WALL } else { COLORS[burst.player] };
+                    if i % 2 == 0 {
+                        paint.circle(x, y, r, color, false);
+                    } else {
+                        paint.rect(x - r, y - r, r * 2.0, r * 2.0, color, false);
+                    }
                 }
             }
         }
-        let wall_t = frame.wall_half_t;
-        for &[x0, y0, x1, y1] in &frame.walls {
-            rect(x0.min(x1) - wall_t, y0.min(y1) - wall_t,
-                x0.max(x1) + wall_t, y0.max(y1) + wall_t, rgb(88, 110, 125));
+
+        let count = scene.players.len().max(1);
+        let slot = ((bounds.right - 24) / count as i32).min(168).max(30);
+        let first = (bounds.right - slot * count as i32) / 2;
+        for (index, _) in scene.players.iter().enumerate() {
+            let x = first + slot * index as i32 + 8;
+            paint.tank(x as f32, (bounds.bottom - 20) as f32, 0.0, 0.43, COLORS[index]);
+        }
+        // Finish GDI+ drawing before writing native, fallback-aware font glyphs.
+        drop(paint);
+
+        let font = CreateFontW(
+            -13, 0, 0, 0, 700, 0, 0, 0,
+            DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, null(),
+        );
+        let bound_font = if font.is_null() { GetStockObject(DEFAULT_GUI_FONT) } else { font };
+        let previous_font = SelectObject(dc, bound_font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        for (x, y, name) in labels {
+            label(dc, bounds.right, x, y, &name);
+        }
+        SetTextColor(dc, colorref(BLACK));
+        if scene.frame.is_none() {
+            let text: Vec<_> = "在设置中选择选手，再开始比赛".encode_utf16().collect();
+            let mut area = bounds;
+            DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut area,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        for (seat, tank) in frame.tanks.iter().enumerate() {
-            let (sin, cos) = tank.rotation.to_radians().sin_cos();
-            let at = |x: f64, y: f64| point(
-                tank.x + tank.size * (x * cos - y * sin),
-                tank.y + tank.size * (x * sin + y * cos),
-            );
-            let part = |x0, y0, x1, y1, color| {
-                let corners = [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)];
-                SetDCBrushColor(dc, color);
-                Polygon(dc, corners.as_ptr(), corners.len() as i32);
+        for (index, player) in scene.players.iter().enumerate() {
+            let x = first + slot * index as i32;
+            let mut name_area = RECT {
+                left: x + 19, top: bounds.bottom - 34, right: x + slot - 27, bottom: bounds.bottom - 6,
             };
-            let color = if tank.alive { side_color(seat) } else { rgb(90, 100, 104) };
-            part(-38.0, -40.5, -23.0, 40.5, rgb(10, 17, 24));
-            part(23.0, -40.5, 38.0, 40.5, rgb(10, 17, 24));
-            part(-30.5, -40.5, 30.5, 40.5, color);
-            part(-8.5, -55.0, 8.5, 0.0, color);
-            circle(tank.x, tank.y, tank.size * 22.0, rgb(22, 42, 53));
-            if tank.alive {
-                circle(tank.x, tank.y, tank.size * 12.0, color);
-            }
-            if frame.free_for_all {
-                let label: Vec<_> = (seat + 1).to_string().encode_utf16().collect();
-                let p = point(tank.x, tank.y + tank.size * 55.0);
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, color);
-                SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-                TextOutW(dc, p.x - (label.len() as i32 * 3), p.y, label.as_ptr(), label.len() as i32);
+            DrawTextW(dc, player.name.as_ptr(), player.name.len() as i32, &mut name_area,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            let score: Vec<_> = player.score.to_string().encode_utf16().collect();
+            let mut score_area = RECT { left: x + slot - 26, right: x + slot - 10, ..name_area };
+            DrawTextW(dc, score.as_ptr(), score.len() as i32, &mut score_area,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, previous_font);
+        if !font.is_null() { DeleteObject(font); }
+    }
+}
+
+unsafe fn label(dc: HDC, width: i32, x: f32, y: f32, name: &[u16]) {
+    unsafe {
+        let mut size = SIZE::default();
+        GetTextExtentPoint32W(dc, name.as_ptr(), name.len() as i32, &mut size);
+        let x = ((x as i32) - size.cx / 2).clamp(4, (width - size.cx - 4).max(4));
+        let y = (y as i32).max(2);
+        SetTextColor(dc, colorref(WHITE));
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                if dx * dx + dy * dy <= 5 {
+                    TextOutW(dc, x + dx, y + dy, name.as_ptr(), name.len() as i32);
+                }
             }
         }
+        SetTextColor(dc, colorref(BLACK));
+        TextOutW(dc, x, y, name.as_ptr(), name.len() as i32);
+    }
+}
 
-        for bullet in &frame.bullets {
-            circle(bullet.x, bullet.y, frame.cell * 0.07, side_color(bullet.owner));
-            if bullet.bounced {
-                circle(bullet.x, bullet.y, frame.cell * 0.032, rgb(255, 244, 207));
+struct Paint {
+    graphics: *mut GpGraphics,
+    brush: *mut GpSolidFill,
+    pen: *mut GpPen,
+}
+
+impl Paint {
+    unsafe fn new(dc: HDC) -> Option<Self> {
+        unsafe {
+            let mut paint = Self { graphics: null_mut(), brush: null_mut(), pen: null_mut() };
+            if GdipCreateFromHDC(dc, &mut paint.graphics) != 0
+                || GdipCreateSolidFill(argb(BLACK), &mut paint.brush) != 0
+                || GdipCreatePen1(argb(BLACK), 1.5, UnitPixel, &mut paint.pen) != 0
+            {
+                return None;
             }
+            GdipSetSmoothingMode(paint.graphics, SmoothingModeAntiAlias);
+            Some(paint)
+        }
+    }
+
+    fn pen(&self, color: u32, width: f32) {
+        unsafe {
+            GdipSetPenColor(self.pen, argb(color));
+            GdipSetPenWidth(self.pen, width);
+        }
+    }
+
+    fn circle(&self, x: f32, y: f32, r: f32, color: u32, outline: bool) {
+        unsafe {
+            GdipSetSolidFillColor(self.brush, color);
+            GdipFillEllipse(self.graphics, self.brush.cast(), x - r, y - r, 2.0 * r, 2.0 * r);
+            if outline { GdipDrawEllipse(self.graphics, self.pen, x - r, y - r, 2.0 * r, 2.0 * r); }
+        }
+    }
+
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32, color: u32, outline: bool) {
+        unsafe {
+            GdipSetSolidFillColor(self.brush, color);
+            GdipFillRectangle(self.graphics, self.brush.cast(), x, y, w, h);
+            if outline { GdipDrawRectangle(self.graphics, self.pen, x, y, w, h); }
+        }
+    }
+
+    fn tank(&self, x: f32, y: f32, rotation: f32, size: f32, color: u32) {
+        unsafe {
+            let mut saved = 0;
+            GdipSaveGraphics(self.graphics, &mut saved);
+            GdipTranslateWorldTransform(self.graphics, x, y, MatrixOrderPrepend);
+            GdipRotateWorldTransform(self.graphics, rotation, MatrixOrderPrepend);
+            GdipScaleWorldTransform(self.graphics, size, size, MatrixOrderPrepend);
+            self.pen(BLACK, 1.5 / size.max(0.5));
+
+            self.rect(-14.5, -12.5, 5.0, 25.0, argb(WALL), false);
+            self.rect(9.5, -12.5, 5.0, 25.0, argb(WALL), false);
+            let mut path = null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
+                GdipAddPathArc(path, -11.0, -13.5, 7.0, 7.0, 180.0, 90.0);
+                GdipAddPathArc(path, 4.0, -13.5, 7.0, 7.0, 270.0, 90.0);
+                GdipAddPathArc(path, 4.0, 6.5, 7.0, 7.0, 0.0, 90.0);
+                GdipAddPathArc(path, -11.0, 6.5, 7.0, 7.0, 90.0, 90.0);
+                GdipClosePathFigure(path);
+                GdipSetSolidFillColor(self.brush, argb(color));
+                GdipFillPath(self.graphics, self.brush.cast(), path);
+                GdipDrawPath(self.graphics, self.pen, path);
+                GdipDeletePath(path);
+            }
+            self.rect(-2.0, -19.0, 4.0, 16.5, argb(color), true);
+            self.circle(0.0, 0.0, 6.0, argb(color), true);
+            GdipRestoreGraphics(self.graphics, saved);
         }
     }
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+impl Drop for Paint {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pen.is_null() { GdipDeletePen(self.pen); }
+            if !self.brush.is_null() { GdipDeleteBrush(self.brush.cast()); }
+            if !self.graphics.is_null() { GdipDeleteGraphics(self.graphics); }
+        }
+    }
+}
+
+fn player_index(frame: &Frame, seat: usize) -> usize {
+    if frame.swapped { 1 - seat } else { seat }
+}
+
+const fn argb(rgb: u32) -> u32 {
+    0xFF000000 | rgb
+}
+
+const fn colorref(rgb: u32) -> COLORREF {
+    ((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16)
 }

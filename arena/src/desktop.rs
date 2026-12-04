@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{FillRect, GetStockObject, SetBkColor, SetDCBrushColor, DC_BRUSH, DEFAULT_GUI_FONT, HBRUSH, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -31,16 +31,21 @@ const SEAT_B: usize = 106;
 const WATCH_STATUS: usize = 107;
 const MODE: usize = 108;
 const ROSTER: usize = 109;
+const SETUP: usize = 110;
 const TIMER: usize = 1;
 
 enum Event {
     Imported(Result<(Import, Plugin)>),
-    Progress(u32, u32),
+    Progress(u32, u32, [u32; 2]),
     Finished(Result<SeriesResult>),
     MeleeFinished(Result<melee::Report>),
 }
 
 struct Ui {
+    window: HWND,
+    setup: HWND,
+    panel_open: bool,
+    panel_labels: [HWND; 3],
     data: PathBuf,
     store: Store,
     catalog: Catalog,
@@ -69,6 +74,7 @@ struct Ui {
 }
 
 pub fn run() -> Result<()> {
+    let _graphics = battlefield::GdiPlus::start()?;
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = wide("TankAIArena");
@@ -76,7 +82,6 @@ pub fn run() -> Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as usize as HBRUSH,
             lpszClassName: class.as_ptr(),
             ..Default::default()
         };
@@ -85,15 +90,19 @@ pub fn run() -> Result<()> {
             "register window: {}",
             std::io::Error::last_os_error()
         );
+        let mut work = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
+        let width = (work.right - work.left).clamp(820, 1180);
+        let height = (work.bottom - work.top).clamp(520, 880);
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
             wide("Tank AI Arena").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1100,
-            680,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -146,13 +155,37 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     return -1;
                 }
             },
+            WM_ERASEBKGND => {
+                let dc = w as HDC;
+                let mut bounds = RECT::default();
+                GetClientRect(window, &mut bounds);
+                SetDCBrushColor(dc, battlefield::BACKGROUND);
+                FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
+                return 1;
+            }
+            WM_CTLCOLORSTATIC => {
+                SetBkColor(w as HDC, battlefield::BACKGROUND);
+                SetDCBrushColor(w as HDC, battlefield::BACKGROUND);
+                return GetStockObject(DC_BRUSH) as LRESULT;
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(l as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = 800;
+                info.ptMinTrackSize.y = 510;
+                return 0;
+            }
+            WM_SIZE => {
+                if let Some(ui) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Ui).as_ref() {
+                    ui.layout();
+                }
+            }
             WM_COMMAND => {
                 let id = w & 0xffff;
                 let notification = ((w >> 16) & 0xffff) as u32;
                 let relevant = match id {
                     SEAT_A | SEAT_B => notification == CBN_SELCHANGE,
                     ROSTER => notification == LBN_SELCHANGE,
-                    IMPORT | START | DEFAULT_A | OPEN | MODE => notification == BN_CLICKED,
+                    IMPORT | START | DEFAULT_A | OPEN | MODE | SETUP => notification == BN_CLICKED,
                     _ => false,
                 };
                 if relevant && l != 0 {
@@ -207,7 +240,7 @@ impl Ui {
         let store = Store::new(&data)?;
         let (sender, messages) = mpsc::channel();
         let label = |name, bounds| control(window, "STATIC", name, 0, 0, bounds);
-        let button = |name, id, bounds| control(window, "BUTTON", name, WS_TABSTOP, id, bounds);
+        let button = |name, id, bounds| control(window, "BUTTON", name, WS_TABSTOP | BS_FLAT as u32, id, bounds);
         let combo = |id, x| {
             control(
                 window,
@@ -244,34 +277,36 @@ impl Ui {
             )
         };
 
-        label("对局观战", [20, 17, 160, 24]);
-        label("亮芯炮弹已反弹", [586, 17, 146, 24]);
-        label("起始种子", [756, 201, 84, 20]);
-        label("每步时限 ms", [956, 201, 98, 20]);
-        label("对局结果", [756, 360, 120, 20]);
-
         let mut ui = Self {
+            window,
+            setup: button("选手设置", SETUP, [0; 4]),
+            panel_open: true,
+            panel_labels: [
+                label("起始种子", [0; 4]),
+                label("每步时限 ms", [0; 4]),
+                label("对局结果", [0; 4]),
+            ],
             data,
             store,
             catalog: Catalog::default(),
-            seats: [combo(SEAT_A, 756), combo(SEAT_B, 756)],
-            seat_labels: [label("选手 A（蓝）", [756, 82, 146, 20]), label("选手 B（橙）", [756, 139, 146, 20])],
-            mode: control(window, "BUTTON", "同图混战 · 点击勾选 2–10 台", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, MODE, [756, 56, 298, 22]),
-            roster: control(window, "LISTBOX", "", WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_MULTIPLESEL as u32, ROSTER, [756, 83, 298, 108]),
-            count_label: label("种子数量", [856, 201, 84, 20]),
-            seed: edit("12345", [756, 224, 92, 25]),
-            count: edit("1", [856, 224, 92, 25]),
-            budget: edit(&DEFAULT_BUDGET_MS.to_string(), [956, 224, 98, 25]),
-            status: label("", [756, 301, 298, 46]),
-            details: output([20, 562, 712, 56]),
-            field: battlefield::create(window, [20, 52, 712, 460])?,
-            watch_status: control(window, "STATIC", "等待开赛", 0, WATCH_STATUS, [20, 525, 712, 26]),
+            seats: [combo(SEAT_A, 0), combo(SEAT_B, 0)],
+            seat_labels: [label("选手 A（蓝）", [0; 4]), label("选手 B（橙）", [0; 4])],
+            mode: control(window, "BUTTON", "同图混战 · 选择 2–10 台", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, MODE, [0; 4]),
+            roster: control(window, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_MULTIPLESEL as u32, ROSTER, [0; 4]),
+            count_label: label("种子数量", [0; 4]),
+            seed: edit("12345", [0; 4]),
+            count: edit("1", [0; 4]),
+            budget: edit(&DEFAULT_BUDGET_MS.to_string(), [0; 4]),
+            status: label("", [0; 4]),
+            details: output([0; 4]),
+            field: battlefield::create(window)?,
+            watch_status: control(window, "STATIC", "等待开赛", 0, WATCH_STATUS, [0; 4]),
             latest_frame: Arc::default(),
             results: output([756, 383, 298, 191]),
             import: button("导入选手 ZIP…", IMPORT, [756, 20, 136, 30]),
             default_a: button("将 A 设为默认版本", DEFAULT_A, [902, 20, 152, 30]),
             start: button("开始比赛", START, [756, 260, 298, 33]),
-            open: button("打开赛果文件夹", OPEN, [756, 586, 298, 31]),
+            open: button("赛果文件夹", OPEN, [0; 4]),
             busy: false,
             report: None,
             messages,
@@ -291,6 +326,7 @@ impl Ui {
                 ui.watch_status,
                 ui.mode,
                 ui.roster,
+                ui.setup,
                 ui.results,
                 ui.default_a,
                 ui.open,
@@ -306,6 +342,11 @@ impl Ui {
 
     fn command(&mut self, id: usize) {
         let result = match id {
+            SETUP => {
+                self.panel_open = !self.panel_open;
+                self.present();
+                Ok(())
+            }
             SEAT_A | SEAT_B | ROSTER | MODE => {
                 self.present();
                 Ok(())
@@ -350,6 +391,7 @@ impl Ui {
 
     fn import_zip(&mut self, path: PathBuf) {
         let (store, sender) = (self.store.clone(), self.sender.clone());
+        self.panel_open = true;
         self.set_busy(true);
         self.set_status("正在校验并导入选手包…");
         thread::spawn(move || {
@@ -381,10 +423,19 @@ impl Ui {
         let (store, data, sender) = (self.store.clone(), self.data.clone(), self.sender.clone());
         let latest = Arc::clone(&self.latest_frame);
         self.report = None;
+        self.panel_open = false;
         self.set_busy(true);
         set_text(self.results, "");
         set_text(self.watch_status, "等待比赛开始…");
-        battlefield::show(self.field, None);
+        let names = entries.iter().enumerate().map(|(index, entry)| {
+            let name = &entry.manifest.name;
+            if entries.iter().filter(|other| other.manifest.name == *name).count() > 1 {
+                format!("{name} #{}", index + 1)
+            } else {
+                name.clone()
+            }
+        });
+        battlefield::roster(self.field, names);
         self.set_status("正在复核选手 ZIP 并启动比赛…");
         thread::spawn(move || {
             let interval = Duration::from_secs_f64(1.0 / TICK_HZ as f64);
@@ -408,8 +459,8 @@ impl Ui {
                 let [a, b] = entries.try_into().unwrap();
                 let result = series::run_observed(
                     &store, &data, settings, a, b,
-                    |done, total| {
-                        let _ = sender.send(Event::Progress(done, total));
+                    |done, total, score| {
+                        let _ = sender.send(Event::Progress(done, total, [score.a_wins, score.b_wins]));
                         if done < total {
                             thread::sleep(Duration::from_millis(750));
                         }
@@ -435,8 +486,9 @@ impl Ui {
                 format!("第 {} 局    {time:.2} 秒    座位 {seats}    在场炮弹 {projectiles}", frame.game)
             };
             set_text(self.watch_status, &status);
-            battlefield::show(self.field, Some(frame));
+            battlefield::show(self.field, frame);
         }
+        battlefield::animate(self.field);
         while let Ok(event) = self.messages.try_recv() {
             match event {
                 Event::Imported(result) => {
@@ -462,15 +514,20 @@ impl Ui {
                         }
                     }
                 }
-                Event::Progress(done, total) => {
-                    self.set_status(&format!("已完成 {done} / {total} 局"))
+                Event::Progress(done, total, points) => {
+                    battlefield::scores(self.field, &points);
+                    self.set_status(&format!("已完成 {done} / {total} 局"));
                 }
                 Event::MeleeFinished(result) => {
                     match result {
                         Ok(report) => {
+                            let scores: Vec<_> = report.entrants.iter().map(|entrant| {
+                                u32::from(report.winner == Some(entrant.number))
+                            }).collect();
+                            battlefield::scores(self.field, &scores);
                             let summary = match (report.winner, report.end) {
                                 (Some(number), _) => format!("冠军 #{number} · {}", report.entrants[number - 1].plugin.label()),
-                                (_, melee::End::AllEliminated) => "全员淘汰".to_owned(),
+                                (_, melee::End::AllEliminated) => "平局 · 全员淘汰".to_owned(),
                                 (_, melee::End::TimeLimit) => "时间到 · 多台存活".to_owned(),
                                 _ => "本局无有效冠军".to_owned(),
                             };
@@ -500,6 +557,7 @@ impl Ui {
                     match result {
                         Ok(report) => {
                             let score = &report.score;
+                            battlefield::scores(self.field, &[score.a_wins, score.b_wins]);
                             let mut text = format!(
                                 "A 胜 {}　B 胜 {}　平局 {}　无效 {}\r\n",
                                 score.a_wins, score.b_wins, score.draws, score.invalid
@@ -628,10 +686,6 @@ impl Ui {
 
     fn present(&self) {
         let melee_mode = self.melee_mode();
-        for control in self.seats.into_iter().chain(self.seat_labels).chain([self.count, self.count_label]) {
-            unsafe { ShowWindow(control, if melee_mode { SW_HIDE } else { SW_SHOW }); }
-        }
-        unsafe { ShowWindow(self.roster, if melee_mode { SW_SHOW } else { SW_HIDE }); }
         let info = |side| {
             self.selected(side)
                 .map(|p| {
@@ -667,6 +721,51 @@ impl Ui {
         enable(self.default_a, !self.busy && if melee_mode { roster.len() == 1 } else { self.selected(0).is_some() });
         enable(self.import, !self.busy);
         enable(self.open, !self.busy && self.report.is_some());
+        self.layout();
+    }
+
+    fn layout(&self) {
+        const HEADER: i32 = 48;
+        const PANEL: i32 = 328;
+        let mut bounds = RECT::default();
+        unsafe { GetClientRect(self.window, &mut bounds); }
+        let field_width = if self.panel_open { bounds.right - PANEL } else { bounds.right };
+        let mode = self.melee_mode();
+        let place = |window, x, y, w: i32, h: i32| unsafe {
+            MoveWindow(window, x, y, w.max(1), h.max(1), 1);
+        };
+        let panel = |window, x, y, w, h, applies| unsafe {
+            let visible = self.panel_open && applies;
+            if visible { place(window, field_width + x, y + HEADER, w, h); }
+            ShowWindow(window, if visible { SW_SHOW } else { SW_HIDE });
+        };
+
+        place(self.field, 0, HEADER, field_width, bounds.bottom - HEADER);
+        place(self.import, 14, 9, 124, 30);
+        place(self.setup, 146, 9, 92, 30);
+        place(self.start, 246, 9, 102, 30);
+        place(self.watch_status, 367, 16, bounds.right - 381, 22);
+
+        panel(self.mode, 10, 0, 305, 24, true);
+        panel(self.roster, 10, 28, 304, 158, mode);
+        for side in 0..2 {
+            let y = 33 + side as i32 * 56;
+            panel(self.seat_labels[side], 10, y, 146, 18, !mode);
+            panel(self.seats[side], 10, y + 20, 304, 260, !mode);
+        }
+        panel(self.panel_labels[0], 10, 195, 88, 20, true);
+        panel(self.seed, 10, 216, 94, 24, true);
+        panel(self.count_label, 112, 195, 88, 20, !mode);
+        panel(self.count, 112, 216, 94, 24, !mode);
+        panel(self.panel_labels[1], 214, 195, 96, 20, true);
+        panel(self.budget, 214, 216, 100, 24, true);
+        panel(self.default_a, 10, 251, 152, 28, true);
+        panel(self.open, 172, 251, 142, 28, true);
+        panel(self.status, 10, 289, 304, 35, true);
+        panel(self.details, 10, 328, 304, 53, true);
+        panel(self.panel_labels[2], 10, 390, 300, 18, bounds.bottom > 520);
+        panel(self.results, 10, 411, 304, bounds.bottom - HEADER - 424, bounds.bottom > 520);
+        set_text(self.setup, if self.panel_open { "收起设置" } else { "选手设置" });
     }
 
     fn set_busy(&mut self, busy: bool) {

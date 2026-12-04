@@ -75,9 +75,9 @@ pub fn run(
     settings: Settings,
     a: Plugin,
     b: Plugin,
-    progress: impl FnMut(u32, u32),
+    mut progress: impl FnMut(u32, u32),
 ) -> Result<SeriesResult> {
-    run_observed(store, data, settings, a, b, progress, None)
+    run_observed(store, data, settings, a, b, |done, total, _| progress(done, total), None)
 }
 
 pub fn run_observed(
@@ -86,7 +86,7 @@ pub fn run_observed(
     settings: Settings,
     a: Plugin,
     b: Plugin,
-    mut progress: impl FnMut(u32, u32),
+    mut progress: impl FnMut(u32, u32, &Score),
     mut spectator: Option<&mut Spectator<'_>>,
 ) -> Result<SeriesResult> {
     ensure!(
@@ -155,7 +155,7 @@ pub fn run_observed(
                 (Outcome::Invalid, _) => report.score.invalid += 1,
             }
             report.games.push(result);
-            progress(report.games.len() as u32, settings.seed_count * 2);
+            progress(report.games.len() as u32, settings.seed_count * 2, &report.score);
         }
     }
 

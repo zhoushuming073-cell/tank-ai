@@ -60,7 +60,7 @@ jobs:
         run: |
           $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
           ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-user")
-          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-melee") -FreeForAll
+          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-melee") -FreeForAll -Screenshot (Join-Path (Resolve-Path arena/dist) "Tank-AI-Arena-Live.png")
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.validate-packages.outcome == 'success' }}
         with:
@@ -74,4 +74,5 @@ jobs:
           path: |
             arena/dist/spectator.json
             arena/dist/free-for-all.json
+            arena/dist/Tank-AI-Arena-Live.png
           if-no-files-found: error

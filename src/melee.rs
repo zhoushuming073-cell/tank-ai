@@ -3,7 +3,7 @@ use kf_engine::{
     game::{Event, Game},
 };
 
-use crate::{observation, snapshot, Action, Observation};
+use crate::{observation, snapshot, weapons::Weapons, Action, Observation};
 
 pub const MIN_TANKS: usize = 2;
 pub const MAX_TANKS: usize = 10;
@@ -32,6 +32,7 @@ pub fn play(
 ) -> Result {
     assert!((MIN_TANKS..=MAX_TANKS).contains(&ready.len()));
     let mut game = Game::new(seed, ready.len());
+    let mut weapons = Weapons::new(ready.len());
     let mut eliminated_at = vec![None; ready.len()];
     for (seat, &ready) in ready.iter().enumerate() {
         if !ready {
@@ -47,6 +48,7 @@ pub fn play(
         None
     };
     loop {
+        weapons.prepare(&mut game, tick);
         let (tanks, bullets) = snapshot(&game);
         let frame = observation(&game, tick, 0, &tanks, &bullets);
         observe(&frame);
@@ -69,7 +71,7 @@ pub fn play(
             }
         }
 
-        let events = game.step();
+        let events = weapons.step(&mut game, tick);
         tick += 1;
         for event in events {
             match event {

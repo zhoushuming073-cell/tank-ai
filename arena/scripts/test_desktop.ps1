@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)] [string] $Arena,
     [Parameter(Mandatory)] [string] $RegisteredData,
     [Parameter(Mandatory)] [string] $LocalData,
-    [switch] $FreeForAll
+    [switch] $FreeForAll,
+    [string] $Screenshot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,17 @@ public static class ArenaWindow {
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowEnabled(IntPtr window);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ClientRect {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr window, out ClientRect bounds);
+
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string text);
@@ -105,6 +117,7 @@ try {
     [void][ArenaWindow]::SendMessage($window, 0x0111, [IntPtr]102, $start)
 
     $seen = @{}
+    $captured = $false
     $lastStatus = ""
     $resultFile = $null
     $deadline = (Get-Date).AddSeconds(70)
@@ -115,6 +128,40 @@ try {
         if ($FreeForAll -and $text -match '同图混战\s+([0-9]+\.[0-9]{2}) 秒\s+存活 (\d+)/10') {
             if (!$seen.ContainsKey('ffa')) { $seen['ffa'] = [Collections.Generic.HashSet[string]]::new() }
             [void]$seen['ffa'].Add($Matches[1])
+            if ($Screenshot -and !$captured -and [double]::Parse($Matches[1], [cultureinfo]::InvariantCulture) -ge 3.0) {
+                $bounds = [ArenaWindow+ClientRect]::new()
+                if (![ArenaWindow]::GetClientRect($battlefield, [ref]$bounds)) { throw 'Cannot measure the battlefield canvas' }
+                $bitmap = [System.Drawing.Bitmap]::new($bounds.Right, $bounds.Bottom)
+                $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                try {
+                    $dc = $graphics.GetHdc()
+                    try {
+                        if (![ArenaWindow]::PrintWindow($battlefield, $dc, 1)) { throw 'Cannot capture the live battlefield' }
+                    } finally {
+                        $graphics.ReleaseHdc($dc)
+                    }
+                    $pixel = $bitmap.GetPixel(6, 6)
+                    if ($pixel.R -ne 234 -or $pixel.G -ne 234 -or $pixel.B -ne 234) {
+                        throw "Battlefield expected #EAEAEA at the edge. Got $pixel"
+                    }
+                    $hasWall = $false
+                    for ($y = 16; $y -lt $bounds.Bottom - 45 -and !$hasWall; $y += 3) {
+                        for ($x = 16; $x -lt $bounds.Right - 16; $x += 3) {
+                            $ink = $bitmap.GetPixel($x, $y)
+                            if ($ink.R -eq 43 -and $ink.G -eq 43 -and $ink.B -eq 43) {
+                                $hasWall = $true
+                                break
+                            }
+                        }
+                    }
+                    if (!$hasWall) { throw 'Battlefield capture lacks the maze strokes' }
+                    $bitmap.Save($Screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+                    $captured = $true
+                } finally {
+                    $graphics.Dispose()
+                    $bitmap.Dispose()
+                }
+            }
         }
         if (!$FreeForAll -and $text -match '第 (\d+) 局\s+([0-9]+\.[0-9]{2}) 秒') {
             $round = $Matches[1]
@@ -130,6 +177,7 @@ try {
     if (!$resultFile) { throw "Desktop match did not save its result. Last status: $lastStatus" }
     $result = Get-Content $resultFile.FullName -Raw | ConvertFrom-Json
     if ($FreeForAll) {
+        if ($Screenshot -and !$captured) { throw 'Live battlefield was not captured' }
         if (!$seen.ContainsKey('ffa') -or $seen['ffa'].Count -lt 5 -or $result.entrants.Count -ne 10 -or $result.mode -ne 'free_for_all' -or ($result.entrants | Where-Object { $null -ne $_.fault })) {
             throw "Desktop did not run one shared match with ten working plugins. Last status: $lastStatus"
         }

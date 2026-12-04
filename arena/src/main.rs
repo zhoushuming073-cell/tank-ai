@@ -66,7 +66,7 @@ fn smoke(zip: Option<OsString>, data: Option<OsString>) -> Result<()> {
         },
         plugin.clone(),
         plugin,
-        |_, _| {},
+        |_, _, _| {},
         Some(&mut |game, swapped, obs| frames.push(Frame::capture(game, swapped, obs))),
     )?;
     ensure!(
