@@ -131,6 +131,7 @@ where A:FnMut()->Box<dyn Bot>, B:FnMut()->Box<dyn Bot> {
     score
 }
 pub mod bots;
+pub mod melee;
 #[cfg(test)]
 mod tests {
     use super::*;

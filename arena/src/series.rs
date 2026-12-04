@@ -90,6 +90,10 @@ pub fn run_observed(
     mut spectator: Option<&mut Spectator<'_>>,
 ) -> Result<SeriesResult> {
     ensure!(
+        a.manifest.protocol_version == VERSION && b.manifest.protocol_version == VERSION,
+        "seat-swapped duel requires protocol v1; use free-for-all for v2 plugins"
+    );
+    ensure!(
         (1..=MAX_SEEDS).contains(&settings.seed_count),
         "seed count must be 1–{MAX_SEEDS}"
     );

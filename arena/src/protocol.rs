@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use tank_ai::{BulletView, Observation, TankView};
 
 pub const VERSION: u32 = 1;
+pub const FULL_FIELD_VERSION: u32 = 2;
 pub const TICK_HZ: u32 = 25;
 pub const MAX_OBSERVE_BYTES: usize = 256 * 1024;
 pub const MAX_REPLY_BYTES: usize = 4 * 1024;

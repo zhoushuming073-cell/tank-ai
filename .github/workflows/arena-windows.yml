@@ -35,6 +35,7 @@ jobs:
           cargo build --release --locked --manifest-path arena/Cargo.toml --bins
           python arena/scripts/make_release.py --bin-dir arena/target/release
       - name: Test the distributed Windows archives
+        id: validate-packages
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
@@ -49,18 +50,28 @@ jobs:
           }
           Get-ChildItem "$data/matches" -Recurse -Filter result.json | Get-Content | Write-Host
           Copy-Item (Join-Path $data "spectator.json") arena/dist/spectator.json
+          $melee = Join-Path $root "free-for-all"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-ffa `"$zip`" `"$melee`"" -Wait -PassThru
+          Get-ChildItem $melee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+          if ($p.ExitCode -ne 0) { throw "Ten-tank smoke failed with exit code $($p.ExitCode)" }
+          Copy-Item (Join-Path $melee "free-for-all.json") arena/dist/free-for-all.json
       - name: Open the desktop and start a live match
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
-          arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-user")
+          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-user")
+          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-melee") -FreeForAll
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.validate-packages.outcome == 'success' }}
         with:
           name: Tank-AI-Arena-Windows-x64
           path: arena/dist/*.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.validate-packages.outcome == 'success' }}
         with:
           name: Arena-spectator-capture
-          path: arena/dist/spectator.json
+          path: |
+            arena/dist/spectator.json
+            arena/dist/free-for-all.json
           if-no-files-found: error

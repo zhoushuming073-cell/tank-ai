@@ -15,8 +15,9 @@ use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::battlefield;
+use tank_ai_arena::melee;
 use tank_ai_arena::package::{Catalog, Import, Plugin, Store};
-use tank_ai_arena::protocol::TICK_HZ;
+use tank_ai_arena::protocol::{TICK_HZ, VERSION};
 use tank_ai_arena::series::{self, SeriesResult, Settings, DEFAULT_BUDGET_MS};
 
 use tank_ai_arena::spectator::Frame;
@@ -28,12 +29,15 @@ const OPEN: usize = 104;
 const SEAT_A: usize = 105;
 const SEAT_B: usize = 106;
 const WATCH_STATUS: usize = 107;
+const MODE: usize = 108;
+const ROSTER: usize = 109;
 const TIMER: usize = 1;
 
 enum Event {
     Imported(Result<(Import, Plugin)>),
     Progress(u32, u32),
     Finished(Result<SeriesResult>),
+    MeleeFinished(Result<melee::Report>),
 }
 
 struct Ui {
@@ -41,6 +45,10 @@ struct Ui {
     store: Store,
     catalog: Catalog,
     seats: [HWND; 2],
+    seat_labels: [HWND; 2],
+    mode: HWND,
+    roster: HWND,
+    count_label: HWND,
     seed: HWND,
     count: HWND,
     budget: HWND,
@@ -143,7 +151,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 let notification = ((w >> 16) & 0xffff) as u32;
                 let relevant = match id {
                     SEAT_A | SEAT_B => notification == CBN_SELCHANGE,
-                    IMPORT | START | DEFAULT_A | OPEN => notification == BN_CLICKED,
+                    ROSTER => notification == LBN_SELCHANGE,
+                    IMPORT | START | DEFAULT_A | OPEN | MODE => notification == BN_CLICKED,
                     _ => false,
                 };
                 if relevant && l != 0 {
@@ -236,11 +245,8 @@ impl Ui {
         };
 
         label("对局观战", [20, 17, 160, 24]);
-        label("蓝色 A    橙色 B    亮芯炮弹已反弹", [469, 17, 277, 24]);
-        label("选手 A", [756, 82, 120, 20]);
-        label("选手 B", [756, 139, 120, 20]);
+        label("亮芯炮弹已反弹", [586, 17, 146, 24]);
         label("起始种子", [756, 201, 84, 20]);
-        label("种子数量", [856, 201, 84, 20]);
         label("每步时限 ms", [956, 201, 98, 20]);
         label("对局结果", [756, 360, 120, 20]);
 
@@ -249,6 +255,10 @@ impl Ui {
             store,
             catalog: Catalog::default(),
             seats: [combo(SEAT_A, 756), combo(SEAT_B, 756)],
+            seat_labels: [label("选手 A（蓝）", [756, 82, 146, 20]), label("选手 B（橙）", [756, 139, 146, 20])],
+            mode: control(window, "BUTTON", "同图混战 · 点击勾选 2–10 台", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, MODE, [756, 56, 298, 22]),
+            roster: control(window, "LISTBOX", "", WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_MULTIPLESEL as u32, ROSTER, [756, 83, 298, 108]),
+            count_label: label("种子数量", [856, 201, 84, 20]),
             seed: edit("12345", [756, 224, 92, 25]),
             count: edit("1", [856, 224, 92, 25]),
             budget: edit(&DEFAULT_BUDGET_MS.to_string(), [956, 224, 98, 25]),
@@ -279,6 +289,8 @@ impl Ui {
                 ui.status,
                 ui.details,
                 ui.watch_status,
+                ui.mode,
+                ui.roster,
                 ui.results,
                 ui.default_a,
                 ui.open,
@@ -287,19 +299,24 @@ impl Ui {
             .all(|h| !h.is_null()),
             "create desktop controls"
         );
+        unsafe { SendMessageW(ui.mode, BM_SETCHECK, 1, 0) };
         ui.refresh([None, None], None)?;
         Ok(ui)
     }
 
     fn command(&mut self, id: usize) {
         let result = match id {
-            SEAT_A | SEAT_B => {
+            SEAT_A | SEAT_B | ROSTER | MODE => {
                 self.present();
                 Ok(())
             }
             START if !self.busy => self.start_match(),
             DEFAULT_A if !self.busy => (|| {
-                let plugin = self.selected(0).context("请选择选手 A")?.clone();
+                let plugin = if self.melee_mode() {
+                    self.selected_roster().into_iter().next().context("请选择要设为默认的版本")?
+                } else {
+                    self.selected(0).context("请选择选手 A")?.clone()
+                };
                 self.store.set_default(&plugin)?;
                 self.refresh(
                     [Some(plugin.clone()), self.selected(1).cloned()],
@@ -341,55 +358,66 @@ impl Ui {
     }
 
     fn start_match(&mut self) -> Result<()> {
-        let a = self.selected(0).context("请选择选手 A")?.clone();
-        let b = self.selected(1).context("请选择选手 B")?.clone();
-        let settings = Settings {
-            start_seed: get_text(self.seed)
-                .parse()
-                .context("起始种子应为 0 到 4294967295")?,
-            seed_count: get_text(self.count)
-                .parse()
-                .context("种子数量应为 1 到 100")?,
-            decision_ms: get_text(self.budget)
-                .parse()
-                .context("每步时限应为 10 到 10000 ms")?,
+        let free_for_all = self.melee_mode();
+        let entries = if free_for_all {
+            let roster = self.selected_roster();
+            ensure!((melee::MIN_TANKS..=melee::MAX_TANKS).contains(&roster.len()), "请勾选 2–10 个选手");
+            roster
+        } else {
+            vec![
+                self.selected(0).context("请选择选手 A")?.clone(),
+                self.selected(1).context("请选择选手 B")?.clone(),
+            ]
         };
-        ensure!(
-            (1..=100).contains(&settings.seed_count),
-            "种子数量应为 1 到 100"
-        );
-        ensure!(
-            (10..=10_000).contains(&settings.decision_ms),
-            "每步时限应为 10 到 10000 ms"
-        );
+        let settings = Settings {
+            start_seed: get_text(self.seed).parse().context("起始种子应为 0 到 4294967295")?,
+            seed_count: if free_for_all { 1 } else {
+                get_text(self.count).parse().context("种子数量应为 1 到 100")?
+            },
+            decision_ms: get_text(self.budget).parse().context("每步时限应为 10 到 10000 ms")?,
+        };
+        ensure!((1..=100).contains(&settings.seed_count), "种子数量应为 1 到 100");
+        ensure!((10..=10_000).contains(&settings.decision_ms), "每步时限应为 10 到 10000 ms");
         let (store, data, sender) = (self.store.clone(), self.data.clone(), self.sender.clone());
         let latest = Arc::clone(&self.latest_frame);
         self.report = None;
         self.set_busy(true);
         set_text(self.results, "");
-        set_text(self.watch_status, "等待第一局开始…");
+        set_text(self.watch_status, "等待比赛开始…");
         battlefield::show(self.field, None);
         self.set_status("正在复核选手 ZIP 并启动比赛…");
         thread::spawn(move || {
             let interval = Duration::from_secs_f64(1.0 / TICK_HZ as f64);
             let mut shown_at = Instant::now();
-            let mut show_frame = |game, swapped, obs: &tank_ai::Observation<'_>| {
-                if obs.tick != 0 {
+            let mut publish = |frame: Frame| {
+                if frame.tick != 0 {
                     thread::sleep(interval.saturating_sub(shown_at.elapsed()));
                 }
-                let frame = Frame::capture(game, swapped, obs);
                 if let Ok(mut latest) = latest.lock() {
                     *latest = Some(frame);
                 }
                 shown_at = Instant::now();
             };
-            let result = series::run_observed(&store, &data, settings, a, b, |done, total| {
-                let _ = sender.send(Event::Progress(done, total));
-                if done < total {
-                    thread::sleep(Duration::from_millis(750));
-                }
-            }, Some(&mut show_frame));
-            let _ = sender.send(Event::Finished(result));
+            if free_for_all {
+                let result = melee::run(
+                    &store, &data, settings.start_seed, settings.decision_ms, entries,
+                    |obs| publish(Frame::melee(obs)),
+                );
+                let _ = sender.send(Event::MeleeFinished(result));
+            } else {
+                let [a, b] = entries.try_into().unwrap();
+                let result = series::run_observed(
+                    &store, &data, settings, a, b,
+                    |done, total| {
+                        let _ = sender.send(Event::Progress(done, total));
+                        if done < total {
+                            thread::sleep(Duration::from_millis(750));
+                        }
+                    },
+                    Some(&mut |game, swapped, obs| publish(Frame::capture(game, swapped, obs))),
+                );
+                let _ = sender.send(Event::Finished(result));
+            }
         });
         Ok(())
     }
@@ -397,11 +425,16 @@ impl Ui {
     fn poll(&mut self) {
         let frame = self.latest_frame.lock().ok().and_then(|mut latest| latest.take());
         if let Some(frame) = frame {
-            let seats = if frame.swapped { "座位 B / A" } else { "座位 A / B" };
-            set_text(self.watch_status, &format!(
-                "第 {} 局    {:.2} 秒    {}    在场炮弹 {}",
-                frame.game, frame.tick as f64 / TICK_HZ as f64, seats, frame.bullets.len(),
-            ));
+            let time = frame.tick as f64 / TICK_HZ as f64;
+            let projectiles = frame.bullets.len();
+            let status = if frame.free_for_all {
+                let living = frame.tanks.iter().filter(|tank| tank.alive).count();
+                format!("同图混战    {time:.2} 秒    存活 {living}/{}    在场炮弹 {projectiles}", frame.tanks.len())
+            } else {
+                let seats = if frame.swapped { "B / A" } else { "A / B" };
+                format!("第 {} 局    {time:.2} 秒    座位 {seats}    在场炮弹 {projectiles}", frame.game)
+            };
+            set_text(self.watch_status, &status);
             battlefield::show(self.field, Some(frame));
         }
         while let Ok(event) = self.messages.try_recv() {
@@ -431,6 +464,37 @@ impl Ui {
                 }
                 Event::Progress(done, total) => {
                     self.set_status(&format!("已完成 {done} / {total} 局"))
+                }
+                Event::MeleeFinished(result) => {
+                    match result {
+                        Ok(report) => {
+                            let summary = match (report.winner, report.end) {
+                                (Some(number), _) => format!("冠军 #{number} · {}", report.entrants[number - 1].plugin.label()),
+                                (_, melee::End::AllEliminated) => "全员淘汰".to_owned(),
+                                (_, melee::End::TimeLimit) => "时间到 · 多台存活".to_owned(),
+                                _ => "本局无有效冠军".to_owned(),
+                            };
+                            let mut text = format!("{summary}\r\n\r\n");
+                            for entrant in &report.entrants {
+                                let outcome = if let Some(fault) = &entrant.fault {
+                                    format!("故障 · {fault}")
+                                } else if let Some(tick) = entrant.eliminated_at {
+                                    format!("淘汰于 {:.2} 秒", tick as f64 / TICK_HZ as f64)
+                                } else {
+                                    "存活".to_owned()
+                                };
+                                text.push_str(&format!("#{} {}\r\n{}\r\n", entrant.number, entrant.plugin.label(), outcome));
+                            }
+                            self.report = Some(report.directory);
+                            set_text(self.results, &text);
+                            self.set_status("混战结束，已保存赛果与日志。");
+                        }
+                        Err(error) => {
+                            self.set_status("比赛未能完成");
+                            set_text(self.results, &format!("{error:#}"));
+                        }
+                    }
+                    self.set_busy(false);
                 }
                 Event::Finished(result) => {
                     match result {
@@ -480,7 +544,18 @@ impl Ui {
     }
 
     fn refresh(&mut self, previous: [Option<Plugin>; 2], fallback: Option<&Plugin>) -> Result<()> {
+        let roster = self.selected_roster();
         self.catalog = self.store.catalog()?;
+        unsafe { SendMessageW(self.roster, LB_RESETCONTENT, 0, 0) };
+        for (index, plugin) in self.catalog.plugins.iter().enumerate() {
+            let name = wide(&format!("{}  [{}]", plugin.label(), plugin.manifest.id));
+            unsafe {
+                SendMessageW(self.roster, LB_ADDSTRING, 0, name.as_ptr() as LPARAM);
+                if roster.contains(plugin) || (roster.is_empty() && fallback == Some(plugin)) {
+                    SendMessageW(self.roster, LB_SETSEL, 1, index as LPARAM);
+                }
+            }
+        }
         for (seat, combo) in self.seats.into_iter().enumerate() {
             unsafe {
                 SendMessageW(combo, CB_RESETCONTENT, 0, 0);
@@ -527,7 +602,7 @@ impl Ui {
             "导入选手 ZIP 后即可选择双方。单个选手也可以自对弈。".to_owned()
         } else {
             format!(
-                "已登记 {} 个选手版本。每个种子自动进行两局，双方互换座位。",
+                "已登记 {} 个选手版本。",
                 self.catalog.plugins.len()
             )
         };
@@ -541,7 +616,22 @@ impl Ui {
         self.catalog.plugins.get(usize::try_from(index).ok()?)
     }
 
+    fn melee_mode(&self) -> bool {
+        unsafe { SendMessageW(self.mode, BM_GETCHECK, 0, 0) != 0 }
+    }
+
+    fn selected_roster(&self) -> Vec<Plugin> {
+        self.catalog.plugins.iter().enumerate()
+            .filter(|(index, _)| unsafe { SendMessageW(self.roster, LB_GETSEL, *index, 0) > 0 })
+            .map(|(_, plugin)| plugin.clone()).collect()
+    }
+
     fn present(&self) {
+        let melee_mode = self.melee_mode();
+        for control in self.seats.into_iter().chain(self.seat_labels).chain([self.count, self.count_label]) {
+            unsafe { ShowWindow(control, if melee_mode { SW_HIDE } else { SW_SHOW }); }
+        }
+        unsafe { ShowWindow(self.roster, if melee_mode { SW_SHOW } else { SW_HIDE }); }
         let info = |side| {
             self.selected(side)
                 .map(|p| {
@@ -555,16 +645,26 @@ impl Ui {
                 })
                 .unwrap_or_else(|| "待选择".to_owned())
         };
-        let mut text = format!("A　{}\r\nB　{}", info(0), info(1));
+        let roster = self.selected_roster();
+        let mut text = if melee_mode {
+            let names = roster.iter().enumerate().map(|(seat, plugin)| format!("#{} {}", seat + 1, plugin.label()))
+                .collect::<Vec<_>>().join("   |   ");
+            format!("同图混战 · 已选 {} / {}\r\n{}", roster.len(), melee::MAX_TANKS, names)
+        } else {
+            format!("A　{}\r\nB　{}", info(0), info(1))
+        };
         for warning in &self.catalog.warnings {
             text.push_str(&format!("\r\n登记异常 · {warning}"));
         }
         set_text(self.details, &text);
-        enable(
-            self.start,
-            !self.busy && self.selected(0).is_some() && self.selected(1).is_some(),
-        );
-        enable(self.default_a, !self.busy && self.selected(0).is_some());
+        let ready = if melee_mode {
+            (melee::MIN_TANKS..=melee::MAX_TANKS).contains(&roster.len())
+        } else {
+            (0..2).all(|side| self.selected(side).is_some_and(|p| p.manifest.protocol_version == VERSION))
+        };
+        enable(self.start, !self.busy && ready);
+        set_text(self.default_a, if melee_mode { "将所选版本设为默认" } else { "将 A 设为默认版本" });
+        enable(self.default_a, !self.busy && if melee_mode { roster.len() == 1 } else { self.selected(0).is_some() });
         enable(self.import, !self.busy);
         enable(self.open, !self.busy && self.report.is_some());
     }
@@ -577,6 +677,8 @@ impl Ui {
             self.seed,
             self.count,
             self.budget,
+            self.roster,
+            self.mode,
         ] {
             enable(control, !busy);
         }

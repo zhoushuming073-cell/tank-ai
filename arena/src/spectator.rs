@@ -22,6 +22,7 @@ pub struct Bullet {
 pub struct Frame {
     pub game: u32,
     pub swapped: bool,
+    pub free_for_all: bool,
     pub tick: u32,
     pub width: f64,
     pub height: f64,
@@ -33,10 +34,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn melee(view: &Observation<'_>) -> Self {
+        Self { free_for_all: true, ..Self::capture(1, false, view) }
+    }
+
     pub fn capture(game: u32, swapped: bool, view: &Observation<'_>) -> Self {
         Self {
             game,
             swapped,
+            free_for_all: false,
             tick: view.tick,
             width: view.map_width as f64 * view.scale,
             height: view.map_height as f64 * view.scale,

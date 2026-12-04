@@ -48,7 +48,7 @@ def package(executable, manifest, readme, assets_root, output):
     meta = json.loads(manifest.read_text(encoding="utf-8"))
     expected = {"id", "name", "version", "protocol_version", "platform", "entrypoint", "assets"}
     if (not isinstance(meta, dict) or meta.keys() != expected
-            or type(meta["protocol_version"]) is not int or meta["protocol_version"] != 1
+            or type(meta["protocol_version"]) is not int or meta["protocol_version"] not in (1, 2)
             or meta["platform"] != "windows-x86_64" or meta["entrypoint"] != "bot.exe"):
         raise ValueError("Expected a v1 windows-x86_64 manifest with entrypoint bot.exe")
     plugin_id, title, version = meta["id"], meta["name"], meta["version"]

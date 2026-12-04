@@ -306,7 +306,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         "invalid version (expected x.y.z)"
     );
     ensure!(
-        manifest.protocol_version == protocol::VERSION,
+        matches!(manifest.protocol_version, protocol::VERSION | protocol::FULL_FIELD_VERSION),
         "unsupported protocol {}",
         manifest.protocol_version
     );

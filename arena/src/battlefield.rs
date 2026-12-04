@@ -10,6 +10,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CLASS: &str = "TankArenaBattlefield";
 const BLUE: COLORREF = rgb(73, 199, 255);
 const AMBER: COLORREF = rgb(255, 168, 67);
+const COLORS: [COLORREF; 10] = [
+    BLUE, AMBER, rgb(120, 226, 141), rgb(233, 120, 247), rgb(243, 218, 106),
+    rgb(255, 111, 127), rgb(110, 233, 225), rgb(173, 177, 255),
+    rgb(195, 242, 127), rgb(250, 164, 186),
+];
 
 pub fn create(parent: HWND, [x, y, width, height]: [i32; 4]) -> Result<HWND> {
     let class: Vec<_> = CLASS.encode_utf16().chain([0]).collect();
@@ -128,7 +133,7 @@ unsafe fn draw(dc: HDC, bounds: RECT, frame: Option<&Frame>) {
             SetDCBrushColor(dc, color);
             Ellipse(dc, p.x - r, p.y - r, p.x + r + 1, p.y + r + 1);
         };
-        let side_color = |seat| if (seat == 0) != frame.swapped { BLUE } else { AMBER };
+        let side_color = |seat: usize| COLORS[if frame.swapped { 1 - seat } else { seat }];
 
         rect(0.0, 0.0, frame.width, frame.height, rgb(24, 38, 48));
         for row in 0..(frame.height / frame.cell).round() as usize {
@@ -158,13 +163,21 @@ unsafe fn draw(dc: HDC, bounds: RECT, frame: Option<&Frame>) {
                 Polygon(dc, corners.as_ptr(), corners.len() as i32);
             };
             let color = if tank.alive { side_color(seat) } else { rgb(90, 100, 104) };
-            part(-45.0, -49.0, 38.0, -28.0, rgb(10, 17, 24));
-            part(-45.0, 28.0, 38.0, 49.0, rgb(10, 17, 24));
-            part(-40.0, -32.0, 36.0, 32.0, color);
-            part(0.0, -7.0, 68.0, 7.0, color);
+            part(-38.0, -40.5, -23.0, 40.5, rgb(10, 17, 24));
+            part(23.0, -40.5, 38.0, 40.5, rgb(10, 17, 24));
+            part(-30.5, -40.5, 30.5, 40.5, color);
+            part(-8.5, -55.0, 8.5, 0.0, color);
             circle(tank.x, tank.y, tank.size * 22.0, rgb(22, 42, 53));
             if tank.alive {
                 circle(tank.x, tank.y, tank.size * 12.0, color);
+            }
+            if frame.free_for_all {
+                let label: Vec<_> = (seat + 1).to_string().encode_utf16().collect();
+                let p = point(tank.x, tank.y + tank.size * 55.0);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, color);
+                SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+                TextOutW(dc, p.x - (label.len() as i32 * 3), p.y, label.as_ptr(), label.len() as i32);
             }
         }
 

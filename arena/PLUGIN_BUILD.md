@@ -2,6 +2,8 @@
 
 发给选手开发者的输入包括本文件、[协议规范](PLUGIN_ARCHITECTURE.md) 和 [Rust Bot API](../BOT_API.md)。GPT-6.2 v3 的 [适配器](src/bin/gpt62.rs)、[清单](contestants/gpt-6.2/manifest.json) 和 [打包脚本](scripts/package_plugin.py) 可直接作参考。
 
+同图混战的新插件可在清单、`init` 与 `ready` 声明协议 v2，直接读取 2–10 台坦克的全场公开状态。原有 v1 包可直接转入兼容模式。字段见[混战协议](PLUGIN_ARCHITECTURE.md#同图混战与完整战场协议)。
+
 ## 从算法到可执行文件
 
 1. 保留选手算法和其许可证。Rust 选手可以复用 `tank-ai` 的 `Bot` 接口，使用 `arena/src/protocol.rs` 读写协议。其他语言按协议实现同样的 JSON 行接口。

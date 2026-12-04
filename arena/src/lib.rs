@@ -1,3 +1,4 @@
+pub mod melee;
 pub mod package;
 pub mod protocol;
 pub mod series;

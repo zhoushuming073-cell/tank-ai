@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)] [string] $Arena,
     [Parameter(Mandatory)] [string] $RegisteredData,
-    [Parameter(Mandatory)] [string] $LocalData
+    [Parameter(Mandatory)] [string] $LocalData,
+    [switch] $FreeForAll
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,7 +38,35 @@ public static class ArenaWindow {
 
 $folder = Join-Path $LocalData 'TankAIArena'
 New-Item -ItemType Directory -Force $folder | Out-Null
-Copy-Item -Recurse (Join-Path $RegisteredData 'plugins') (Join-Path $folder 'plugins')
+if ($FreeForAll) {
+    @'
+import hashlib, io, json, pathlib, sys, zipfile
+
+data, dest = map(pathlib.Path, sys.argv[1:])
+source = next((data / "plugins").glob("*/*/package.zip"))
+with zipfile.ZipFile(source) as archive:
+    contents = {name: archive.read(name) for name in archive.namelist()}
+    original = json.loads(contents.pop("manifest.json"))
+for index in range(1, 11):
+    manifest = dict(original, id=f"smoke-tank-{index:02}", name=f"Smoke Tank {index:02}")
+    version = dest / "plugins" / manifest["id"] / manifest["version"]
+    version.mkdir(parents=True)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as package:
+        package.writestr("manifest.json", json.dumps(manifest))
+        for name, content in contents.items():
+            package.writestr(name, content)
+    blob = buffer.getvalue()
+    (version / "package.zip").write_bytes(blob)
+    (version / "plugin.json").write_text(
+        json.dumps({"manifest": manifest, "sha256": hashlib.sha256(blob).hexdigest()}),
+        encoding="utf-8",
+    )
+'@ | python - $RegisteredData $folder
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare ten contestant fixtures' }
+} else {
+    Copy-Item -Recurse (Join-Path $RegisteredData 'plugins') (Join-Path $folder 'plugins')
+}
 $previousLocalData = $env:LOCALAPPDATA
 $process = $null
 try {
@@ -57,7 +86,17 @@ try {
 
     $watch = [ArenaWindow]::GetDlgItem($window, 107)
     if ($watch -eq [IntPtr]::Zero) { throw 'Live spectator status missing' }
-    Write-Host "Spectator status before match: $([ArenaWindow]::Read($watch))"
+    if ($FreeForAll) {
+        $roster = [ArenaWindow]::GetDlgItem($window, 109)
+        if ($roster -eq [IntPtr]::Zero) { throw 'Contestant roster missing' }
+        [void][ArenaWindow]::SendMessage($roster, 0x0185, [IntPtr]1, [IntPtr](-1))
+        [void][ArenaWindow]::SendMessage($window, 0x0111, [IntPtr](0x10000 + 109), $roster)
+    } else {
+        $mode = [ArenaWindow]::GetDlgItem($window, 108)
+        if ($mode -eq [IntPtr]::Zero) { throw 'Mode selector missing' }
+        [void][ArenaWindow]::SendMessage($mode, 0x00F1, [IntPtr]::Zero, [IntPtr]::Zero)
+        [void][ArenaWindow]::SendMessage($window, 0x0111, [IntPtr]108, $mode)
+    }
 
     $start = [ArenaWindow]::GetDlgItem($window, 102)
     if ($start -eq [IntPtr]::Zero -or ![ArenaWindow]::IsWindowEnabled($start)) {
@@ -68,14 +107,16 @@ try {
     $seen = @{}
     $lastStatus = ""
     $resultFile = $null
-    $deadline = (Get-Date).AddSeconds(35)
+    $deadline = (Get-Date).AddSeconds(70)
     do {
         Start-Sleep -Milliseconds 115
         $text = [ArenaWindow]::Read($watch)
-        if ($text -ne $lastStatus) {
-            $lastStatus = $text
+        $lastStatus = $text
+        if ($FreeForAll -and $text -match '同图混战\s+([0-9]+\.[0-9]{2}) 秒\s+存活 (\d+)/10') {
+            if (!$seen.ContainsKey('ffa')) { $seen['ffa'] = [Collections.Generic.HashSet[string]]::new() }
+            [void]$seen['ffa'].Add($Matches[1])
         }
-        if ($text -match '第 (\d+) 局\s+([0-9]+\.[0-9]{2}) 秒') {
+        if (!$FreeForAll -and $text -match '第 (\d+) 局\s+([0-9]+\.[0-9]{2}) 秒') {
             $round = $Matches[1]
             if (!$seen.ContainsKey($round)) { $seen[$round] = [Collections.Generic.HashSet[string]]::new() }
             [void]$seen[$round].Add($Matches[2])
@@ -87,12 +128,19 @@ try {
     } until (($resultFile -and [ArenaWindow]::IsWindowEnabled($start)) -or (Get-Date) -ge $deadline)
 
     if (!$resultFile) { throw "Desktop match did not save its result. Last status: $lastStatus" }
+    $result = Get-Content $resultFile.FullName -Raw | ConvertFrom-Json
+    if ($FreeForAll) {
+        if (!$seen.ContainsKey('ffa') -or $seen['ffa'].Count -lt 5 -or $result.entrants.Count -ne 10 -or $result.mode -ne 'free_for_all' -or ($result.entrants | Where-Object { $null -ne $_.fault })) {
+            throw "Desktop did not run one shared match with ten working plugins. Last status: $lastStatus"
+        }
+        Write-Host "Desktop ran a shared ten-tank match and displayed $($seen['ffa'].Count) distinct frame times."
+        return
+    }
     foreach ($round in '1','2') {
         if (!$seen.ContainsKey($round) -or $seen[$round].Count -lt 5) {
             throw "Round $round did not display a moving match clock. Last status: $lastStatus"
         }
     }
-    $result = Get-Content $resultFile.FullName -Raw | ConvertFrom-Json
     if ($result.games.Count -ne 2 -or ($result.games | Where-Object { $_.applied_ticks -eq 0 -or $_.faults.Where({ $null -ne $_ }).Count -gt 0 })) {
         throw 'Desktop self-match did not complete both games without faults'
     }

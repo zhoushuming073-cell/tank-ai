@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
+use tank_ai_arena::melee;
 use tank_ai_arena::package::{Import, Store};
 use tank_ai_arena::series::{self, Settings};
 use tank_ai_arena::spectator::Frame;
@@ -27,10 +28,10 @@ fn main() {
     };
     let zip = args.next();
     let data = args.next();
-    let result = if command == "--smoke" && args.next().is_none() {
-        smoke(zip, data.clone())
-    } else {
-        Err(anyhow::anyhow!("usage: Arena.exe --smoke PLUGIN.zip DATA"))
+    let result = match (command.to_str(), args.next()) {
+        (Some("--smoke"), None) => smoke(zip, data.clone()),
+        (Some("--smoke-ffa"), None) => smoke_melee(zip, data.clone()),
+        _ => Err(anyhow::anyhow!("usage: Arena.exe (--smoke | --smoke-ffa) PLUGIN.zip DATA")),
     };
     if let Err(error) = result {
         let message = format!("{error:#}");
@@ -90,6 +91,37 @@ fn smoke(zip: Option<OsString>, data: Option<OsString>) -> Result<()> {
     ensure!(observed.next().is_none(), "unexpected spectator frame");
     ensure!(frames.iter().any(|frame| !frame.bullets.is_empty()), "spectator recorded no shots");
     serde_json::to_writer(std::fs::File::create(data.join("spectator.json"))?, &frames)?;
+    println!("{}", result.directory.display());
+    Ok(())
+}
+
+
+fn smoke_melee(zip: Option<OsString>, data: Option<OsString>) -> Result<()> {
+    let zip = PathBuf::from(zip.context("missing plugin ZIP")?);
+    let data = PathBuf::from(data.context("missing output directory")?);
+    let store = Store::new(&data)?;
+    let (_, plugin) = store.import(&zip)?;
+    let mut frames = Vec::new();
+    let result = melee::run(
+        &store,
+        &data,
+        12345,
+        500,
+        vec![plugin; melee::MAX_TANKS],
+        |view| frames.push(Frame::melee(view)),
+    )?;
+    ensure!(result.entrants.iter().all(|entry| entry.fault.is_none()), "free-for-all bot fault; inspect {}", result.directory.display());
+    ensure!(
+        frames.len() == result.applied_ticks as usize + 1
+            && frames.iter().enumerate().all(|(tick, frame)| {
+                frame.tick as usize == tick && frame.tanks.len() == melee::MAX_TANKS
+            })
+            && frames.first().is_some_and(|frame| frame.tanks.iter().all(|tank| tank.alive))
+            && frames.iter().any(|frame| !frame.bullets.is_empty())
+            && result.entrants.iter().any(|entry| entry.eliminated_at.is_some()),
+        "missing live free-for-all states or eliminations"
+    );
+    serde_json::to_writer(std::fs::File::create(data.join("free-for-all.json"))?, &frames)?;
     println!("{}", result.directory.display());
     Ok(())
 }
