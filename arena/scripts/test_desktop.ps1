@@ -55,11 +55,9 @@ try {
     $battlefield = [ArenaWindow]::FindWindowEx($window, [IntPtr]::Zero, 'TankArenaBattlefield', $null)
     if ($battlefield -eq [IntPtr]::Zero) { throw 'Battlefield canvas missing' }
 
-    $watch = [IntPtr]::Zero
-    do {
-        $watch = [ArenaWindow]::FindWindowEx($window, $watch, 'STATIC', $null)
-    } until ($watch -eq [IntPtr]::Zero -or [ArenaWindow]::Read($watch) -eq '等待开赛')
+    $watch = [ArenaWindow]::GetDlgItem($window, 107)
     if ($watch -eq [IntPtr]::Zero) { throw 'Live spectator status missing' }
+    Write-Host "Spectator status before match: $([ArenaWindow]::Read($watch))"
 
     $start = [ArenaWindow]::GetDlgItem($window, 102)
     if ($start -eq [IntPtr]::Zero -or ![ArenaWindow]::IsWindowEnabled($start)) {
@@ -68,11 +66,15 @@ try {
     [void][ArenaWindow]::SendMessage($window, 0x0111, [IntPtr]102, $start)
 
     $seen = @{}
+    $lastStatus = ""
     $resultFile = $null
     $deadline = (Get-Date).AddSeconds(35)
     do {
         Start-Sleep -Milliseconds 115
         $text = [ArenaWindow]::Read($watch)
+        if ($text -ne $lastStatus) {
+            $lastStatus = $text
+        }
         if ($text -match '第 (\d+) 局\s+([0-9]+\.[0-9]{2}) 秒') {
             $round = $Matches[1]
             if (!$seen.ContainsKey($round)) { $seen[$round] = [Collections.Generic.HashSet[string]]::new() }
@@ -84,10 +86,10 @@ try {
         }
     } until (($resultFile -and [ArenaWindow]::IsWindowEnabled($start)) -or (Get-Date) -ge $deadline)
 
-    if (!$resultFile) { throw 'Desktop match did not save its result' }
+    if (!$resultFile) { throw "Desktop match did not save its result. Last status: $lastStatus" }
     foreach ($round in '1','2') {
         if (!$seen.ContainsKey($round) -or $seen[$round].Count -lt 5) {
-            throw "Round $round did not display a moving match clock"
+            throw "Round $round did not display a moving match clock. Last status: $lastStatus"
         }
     }
     $result = Get-Content $resultFile.FullName -Raw | ConvertFrom-Json

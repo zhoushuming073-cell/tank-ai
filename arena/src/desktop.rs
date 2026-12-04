@@ -27,6 +27,7 @@ const DEFAULT_A: usize = 103;
 const OPEN: usize = 104;
 const SEAT_A: usize = 105;
 const SEAT_B: usize = 106;
+const WATCH_STATUS: usize = 107;
 const TIMER: usize = 1;
 
 enum Event {
@@ -254,7 +255,7 @@ impl Ui {
             status: label("", [756, 301, 298, 46]),
             details: output([20, 562, 712, 56]),
             field: battlefield::create(window, [20, 52, 712, 460])?,
-            watch_status: label("等待开赛", [20, 525, 712, 26]),
+            watch_status: control(window, "STATIC", "等待开赛", 0, WATCH_STATUS, [20, 525, 712, 26]),
             latest_frame: Arc::default(),
             results: output([756, 383, 298, 191]),
             import: button("导入选手 ZIP…", IMPORT, [756, 20, 136, 30]),
