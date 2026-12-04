@@ -29,11 +29,18 @@ jobs:
           if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6b235eb4edc0d77f399b8d3bc2eb08ce7d3b3b93') {
             throw "GPT-6.2 source differs from the pinned v3 submission"
           }
+          if ((git hash-object arena/src/bots/gpt-6-codex.rs) -ne 'c81eff7d0245080b1b459c68e857a305d52eb960') {
+            throw "GPT-6 Codex source differs from the pinned bot/gpt-6-codex submission"
+          }
+          if ((git hash-object arena/tests/support/gpt_6_codex_physics.rs) -ne '16c6eed51911c21968ff57ef4725d5ead0680f5c') {
+            throw "GPT-6 Codex physics tests differ from the pinned source branch"
+          }
           rustup default stable-x86_64-pc-windows-msvc
           cargo test --release --locked
           cargo test --release --locked --manifest-path arena/Cargo.toml
           cargo build --release --locked --manifest-path arena/Cargo.toml --bins
           python arena/scripts/make_release.py --bin-dir arena/target/release
+          python arena/scripts/package_plugin.py --exe arena/target/release/gpt6-codex-v1.exe --manifest arena/contestants/gpt-6-codex/manifest.json --readme arena/contestants/gpt-6-codex/README.md --assets-root arena/contestants/gpt-6-codex --out arena/dist/GPT-6-Codex-v1-plugin.zip
       - name: Test the distributed Windows archives
         id: validate-packages
         shell: pwsh
@@ -55,6 +62,21 @@ jobs:
           Get-ChildItem $melee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
           if ($p.ExitCode -ne 0) { throw "Ten-tank smoke failed with exit code $($p.ExitCode)" }
           Copy-Item (Join-Path $melee "free-for-all.json") arena/dist/free-for-all.json
+          $codexZip = (Resolve-Path arena/dist/GPT-6-Codex-v1-plugin.zip).Path
+          $codexData = Join-Path $root "codex-data"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$codexZip`" `"$codexData`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $codexData -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "GPT-6 Codex 1v1 smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem "$codexData/matches" -Recurse -Filter result.json | Get-Content | Write-Host
+          $codexMelee = Join-Path $root "codex-ffa"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-ffa `"$codexZip`" `"$codexMelee`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $codexMelee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "Codex ten-tank smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem "$codexMelee/matches" -Recurse -Filter result.json | Get-Content | Write-Host
       - name: Open the desktop and start a live match
         shell: pwsh
         run: |
