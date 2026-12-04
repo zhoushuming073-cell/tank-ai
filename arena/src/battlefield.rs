@@ -271,16 +271,23 @@ unsafe fn draw(dc: HDC, bounds: RECT, scene: &Scene) {
         let slot = ((bounds.right - 24) / count as i32).min(168).max(30);
         let first = (bounds.right - slot * count as i32) / 2;
         for (index, _) in scene.players.iter().enumerate() {
-            let x = first + slot * index as i32 + 8;
-            paint.tank(x as f32, (bounds.bottom - 20) as f32, 0.0, 0.43, COLORS[index]);
+            let x = (first + slot * index as i32 + 3) as f32;
+            let y = (bounds.bottom - 24) as f32;
+            paint.pen(BLACK, 0.75);
+            paint.rect(x - 1.0, y, 3.0, 9.0, argb(WALL), false);
+            paint.rect(x + 7.0, y, 3.0, 9.0, argb(WALL), false);
+            paint.rect(x + 1.0, y, 7.0, 9.0, argb(COLORS[index]), true);
+            paint.rect(x + 3.25, y - 2.0, 2.5, 4.0, argb(COLORS[index]), true);
         }
         // Finish GDI+ drawing before writing native, fallback-aware font glyphs.
         drop(paint);
 
-        let font = CreateFontW(
-            -13, 0, 0, 0, 700, 0, 0, 0,
-            DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, null(),
+        let face: Vec<_> = "Segoe UI".encode_utf16().chain([0]).collect();
+        let make_font = |height, weight| CreateFontW(
+            -height, 0, 0, 0, weight, 0, 0, 0,
+            DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr(),
         );
+        let font = make_font(13, 700);
         let bound_font = if font.is_null() { GetStockObject(DEFAULT_GUI_FONT) } else { font };
         let previous_font = SelectObject(dc, bound_font);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -295,28 +302,32 @@ unsafe fn draw(dc: HDC, bounds: RECT, scene: &Scene) {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
+        let score_font = make_font(12, 500);
+        if !score_font.is_null() { SelectObject(dc, score_font); }
         for (index, player) in scene.players.iter().enumerate() {
             let x = first + slot * index as i32;
-            let mut name_area = RECT {
-                left: x + 19, top: bounds.bottom - 34, right: x + slot - 27, bottom: bounds.bottom - 6,
-            };
-            DrawTextW(dc, player.name.as_ptr(), player.name.len() as i32, &mut name_area,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             let score: Vec<_> = player.score.to_string().encode_utf16().collect();
-            let mut score_area = RECT { left: x + slot - 26, right: x + slot - 10, ..name_area };
+            let score_left = x + slot - 4 - text_width(dc, &score);
+            let mut name_area = RECT {
+                left: x + 16, top: bounds.bottom - 34, right: score_left - 5, bottom: bounds.bottom - 6,
+            };
+            let name = fit_name(dc, &player.name, name_area.right - name_area.left);
+            DrawTextW(dc, name.as_ptr(), name.len() as i32, &mut name_area,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let mut score_area = RECT { left: score_left, right: x + slot - 4, ..name_area };
             DrawTextW(dc, score.as_ptr(), score.len() as i32, &mut score_area,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, previous_font);
+        if !score_font.is_null() { DeleteObject(score_font); }
         if !font.is_null() { DeleteObject(font); }
     }
 }
 
 unsafe fn label(dc: HDC, width: i32, x: f32, y: f32, name: &[u16]) {
     unsafe {
-        let mut size = SIZE::default();
-        GetTextExtentPoint32W(dc, name.as_ptr(), name.len() as i32, &mut size);
-        let x = ((x as i32) - size.cx / 2).clamp(4, (width - size.cx - 4).max(4));
+        let text_width = text_width(dc, name);
+        let x = ((x as i32) - text_width / 2).clamp(4, (width - text_width - 4).max(4));
         let y = (y as i32).max(2);
         SetTextColor(dc, colorref(WHITE));
         for dy in -2i32..=2 {
@@ -329,6 +340,29 @@ unsafe fn label(dc: HDC, width: i32, x: f32, y: f32, name: &[u16]) {
         SetTextColor(dc, colorref(BLACK));
         TextOutW(dc, x, y, name.as_ptr(), name.len() as i32);
     }
+}
+
+fn text_width(dc: HDC, text: &[u16]) -> i32 {
+    let mut size = SIZE::default();
+    unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size); }
+    size.cx
+}
+
+fn fit_name(dc: HDC, name: &[u16], width: i32) -> Vec<u16> {
+    if text_width(dc, name) <= width {
+        return name.to_vec();
+    }
+    let name: Vec<_> = String::from_utf16_lossy(name).chars().collect();
+    for kept in (1..name.len()).rev() {
+        let tail = (kept / 2).max(1);
+        let compact: String = name[..kept - tail].iter().copied().chain(['…'])
+            .chain(name[name.len() - tail..].iter().copied()).collect();
+        let compact: Vec<_> = compact.encode_utf16().collect();
+        if text_width(dc, &compact) <= width {
+            return compact;
+        }
+    }
+    vec![0x2026]
 }
 
 struct Paint {

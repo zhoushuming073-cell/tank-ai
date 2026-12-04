@@ -60,6 +60,10 @@ impl Weapons {
     }
 
     fn advance(&self, game: &mut Game, index: usize) {
+        if game.bullets[index].just_created {
+            game.bullets[index].just_created = false;
+            return;
+        }
         // A nonzero engine collision mask leaves movement and ricochets intact.
         game.bullets[index].deadly = 1;
         bullet_update(game, index);
@@ -130,6 +134,7 @@ mod tests {
         bullet.x_speed = 0.0;
         bullet.y_speed = 0.0;
         bullet.has_bounced = true;
+        bullet.just_created = false;
         for tick in 0..2 {
             let events = weapons.step(&mut game, tick);
             assert!(game.tanks[0].alive);
@@ -147,4 +152,26 @@ mod tests {
         }
         assert!(weapons.step(&mut game, SETTLEMENT_FRAMES as u32 - 1).contains(&Event::RoundEnd(Some(0))));
     }
+
+    #[test]
+    fn a_dead_opponents_projectile_can_still_eliminate_the_survivor() {
+        let mut game = Game::range_arena(31, 10, 8);
+        let mut weapons = Weapons::new(2);
+        let target = game.tanks[0];
+        game.inject_bullet(1, target.x, target.y, target.rotation);
+        let bullet = game.bullets.last_mut().unwrap();
+        bullet.x = target.x;
+        bullet.y = target.y;
+        bullet.x_speed = 0.0;
+        bullet.y_speed = 0.0;
+        bullet.just_created = false;
+        game.destroy_tank(1);
+
+        let events = weapons.step(&mut game, 0);
+        assert!(events.contains(&Event::Hit { owner: 1, victim: 0 }));
+        assert!(events.contains(&Event::RoundEnd(None)));
+        assert!(game.bullets.is_empty());
+        assert_eq!(game.tanks[1].bullets_fired, 0);
+    }
+
 }
