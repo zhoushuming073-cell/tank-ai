@@ -1,18 +1,40 @@
 # Tank AI Arena 主程序
 
-本目录用于开发 Windows 11 x64 的 `Arena.exe`。组织者打开主程序，导入选手 ZIP，在对局设置中选择双方及具体版本，再开始比赛。选手更新通过导入新版 ZIP 完成，历史版本可共存并用于复赛。
+Windows 11 x64 桌面裁判。解压主程序包并运行 `Arena.exe`，导入选手 ZIP，选择 A、B 两边的具体版本，然后开始比赛。唯一随首版发布的选手插件是 GPT-6.2 v3。导入一个插件后即可用同版本自对弈，也可以后续导入其他遵循协议的选手。
 
-当前提交建立开发目录和插件规范。桌面程序、导入器和插件进程适配层待实现。
-
-- [架构与插件协议](PLUGIN_ARCHITECTURE.md)
-- [Alpha AI v2.0 的 manifest 示例](examples/manifest.json)
-- [现有 Rust Bot API](../BOT_API.md)
-
-| 组件 | 职责 |
+| 功能 | 操作 |
 | --- | --- |
-| Arena 桌面界面 | 导入 ZIP、查看版本与兼容状态、选择参赛版本、查看赛果与日志 |
-| 插件管理 | 校验和登记 ZIP、维护版本目录、记录 SHA-256 |
-| 选手进程适配层 | 启动 `bot.exe`、收发观测与动作、处理超时和进程退出 |
-| 裁判调度 | 复用现有 Killfield 引擎，生成观测、推进物理、结算并记录对局 |
+| 导入选手 | 选择未解压的 ZIP。相同版本和哈希会去重，异内容同版本会报错 |
+| 管理版本 | 两个下拉框列出已登记版本。选中 A 的版本后可设为该选手的默认版本，新版本导入后旧版仍可选 |
+| 开始比赛 | 设置起始种子、种子数量和每步时限。每个种子使用同一地图交换双方座位，各自重新启动进程 |
+| 查看结果 | 界面显示每局座位、结果、步数及插件故障。可打开赛果目录查看 JSON 和 stderr 日志 |
 
-第一阶段用两个遵循协议的本地测试 Bot 验证 Windows 11 上从导入到完成 1v1 的全流程。验收覆盖版本并存、重复导入、版本冲突、座位互换、坏包和进程故障。现有 Rust 选手可通过单独的可执行适配器接入，适配器将消息转换为现有 `Observation` 和 `Action`。
+赛果保存在 `%LOCALAPPDATA%\TankAIArena\matches`，记录双方版本、原包 SHA-256、种子、时限和引擎提交。导入登记保存在同一数据目录下的 `plugins`。首版界面展示进度和结果。仅运行审查过的插件，选手进程拥有当前用户的文件和网络访问权限。
+
+- [Windows 使用说明](WINDOWS.md)
+- [插件开发、打包与交付模板](PLUGIN_BUILD.md)
+- [ZIP 与进程通信协议](PLUGIN_ARCHITECTURE.md)
+- [GPT-6.2 v3 的插件配置和源码快照](contestants/gpt-6.2)
+
+## 构建与测试
+
+在仓库根目录执行，Windows x64 上需要 Rust stable、MSVC 构建工具与 Python 3.10 或更新版本。
+
+```powershell
+git submodule update --init --recursive
+cargo test --release --locked
+cargo test --release --locked --manifest-path arena/Cargo.toml
+cargo build --release --locked --manifest-path arena/Cargo.toml --bins
+python arena/scripts/make_release.py --bin-dir arena/target/release
+```
+
+`arena/dist` 生成 `Tank-AI-Arena-Windows-x64.zip` 和 `GPT-6.2-v3-plugin.zip`。验收命令使用单一插件完成种子 `12345` 的两局换边自对弈，每步时限为 500 ms。两局都须完成至少一步且无进程故障。
+
+```powershell
+$exe = (Resolve-Path arena/target/release/Arena.exe).Path
+$zip = (Resolve-Path arena/dist/GPT-6.2-v3-plugin.zip).Path
+$out = Join-Path (Resolve-Path arena/dist).Path "smoke"
+$p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$zip`" `"$out`"" -Wait -PassThru
+if ($p.ExitCode -ne 0) { Get-Content "$out/smoke-error.txt"; throw "Arena smoke failed" }
+Get-ChildItem $out/matches -Recurse -Filter result.json
+```

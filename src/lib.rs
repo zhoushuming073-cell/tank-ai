@@ -3,22 +3,29 @@ use kf_engine::{duel::{apply_duel_action, duel_game, duel_settle, DuelState, Opp
 pub struct Action(u16);
 impl Action {
     pub const IDLE: Self = Self(8);
+    pub fn components(self) -> (i8, i8, bool) {
+        ((self.0 / 6) as i8 - 1, ((self.0 / 2) % 3) as i8 - 1, self.0 % 2 == 1)
+    }
     pub fn new(throttle:i8, turn:i8, fire:bool) -> Self {
         if !(-1..=1).contains(&throttle) || !(-1..=1).contains(&turn) { return Self::IDLE; }
         Self(((throttle+1) as u16*3+(turn+1) as u16)*2+fire as u16)
     }
 }
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TankView {
     pub x:f64, pub y:f64, pub rotation:f64, pub alive:bool,
     pub forward_speed:f64, pub backup_speed:f64, pub turn_speed:f64,
     pub display_scale:f64, pub bullets_fired:i32, pub trigger_released:bool,
 }
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BulletView {
     pub id:u32, pub owner:usize, pub x:f64, pub y:f64,
     pub x_speed:f64, pub y_speed:f64, pub lifetime:i32, pub deadly:i32, pub has_bounced:bool,
 }
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug)]
 pub struct Observation<'a> {
     pub tick:u32, pub seat:usize, pub map_width:usize, pub map_height:usize,
     pub scale:f64, pub wall_half_t:f64, pub walls:&'a [[f64;4]],
@@ -33,22 +40,38 @@ fn snapshot(g:&Game) -> (Vec<TankView>,Vec<BulletView>) {
     (tanks,bullets)
 }
 pub fn play(seed:u32, a:&mut dyn Bot, b:&mut dyn Bot) -> ResultKind {
+    use std::convert::Infallible;
+    play_with(seed, |observations, alive| {
+        Ok::<_, Infallible>([
+            if alive[0] { a.decide(&observations[0]) } else { Action::IDLE },
+            if alive[1] { b.decide(&observations[1]) } else { Action::IDLE },
+        ])
+    }).unwrap()
+}
+
+/// Collect both actions from the same public snapshot before advancing the engine.
+pub fn play_with<E>(
+    seed: u32,
+    mut decide: impl FnMut([Observation<'_>; 2], [bool; 2]) -> Result<[Action; 2], E>,
+) -> Result<ResultKind, E> {
     let mut g=duel_game(seed,Opponent::Frozen);
     let mut s=DuelState::new(seed,Opponent::Frozen,&g);
     loop {
         let (tanks,bullets)=snapshot(&g);
         let obs=|seat| Observation{tick:s.frames,seat,map_width:g.maze.w,map_height:g.maze.h,scale:g.scale,wall_half_t:g.wall_half_t,walls:g.walls.as_slice(),tanks:&tanks,bullets:&bullets,max_bullets:g.settings_max_bullets};
-        let aa=if tanks[0].alive {a.decide(&obs(0))} else {Action::IDLE};
-        let bb=if tanks[1].alive {b.decide(&obs(1))} else {Action::IDLE};
+        let alive = [tanks[0].alive, tanks[1].alive];
+        let [aa, bb] = decide([obs(0), obs(1)], alive)?;
+        let aa = if alive[0] { aa } else { Action::IDLE };
+        let bb = if alive[1] { bb } else { Action::IDLE };
         apply_duel_action(&mut g,0,aa.0);
         s.record_action(aa.0);
         s.before_step_with(&mut g,Some(bb.0));
         let events=g.step();
         match duel_settle(&g,&mut s,&events).outcome {
             Outcome::Running=>{},
-            Outcome::Win=>return ResultKind::Seat0,
-            Outcome::Loss=>return ResultKind::Seat1,
-            Outcome::DoubleDeath|Outcome::Draw=>return ResultKind::Draw,
+            Outcome::Win=>return Ok(ResultKind::Seat0),
+            Outcome::Loss=>return Ok(ResultKind::Seat1),
+            Outcome::DoubleDeath|Outcome::Draw=>return Ok(ResultKind::Draw),
         }
     }
 }

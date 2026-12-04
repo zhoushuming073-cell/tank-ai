@@ -1,0 +1,55 @@
+name: Arena Windows x64
+
+on:
+  push:
+    branches: [main, 'arena/**']
+    paths:
+      - 'arena/**'
+      - 'src/**'
+      - 'killfield'
+      - 'Cargo.*'
+      - '.github/workflows/arena-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify contestant source and build
+        shell: pwsh
+        run: |
+          if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6b235eb4edc0d77f399b8d3bc2eb08ce7d3b3b93') {
+            throw "GPT-6.2 source differs from the pinned v3 submission"
+          }
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo test --release --locked
+          cargo test --release --locked --manifest-path arena/Cargo.toml
+          cargo build --release --locked --manifest-path arena/Cargo.toml --bins
+          python arena/scripts/make_release.py --bin-dir arena/target/release
+      - name: Test the distributed Windows archives
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
+          Expand-Archive arena/dist/Tank-AI-Arena-Windows-x64.zip (Join-Path $root "app")
+          $exe = Join-Path $root "app/Arena.exe"
+          $zip = (Resolve-Path arena/dist/GPT-6.2-v3-plugin.zip).Path
+          $data = Join-Path $root "data"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$zip`" `"$data`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $data -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "Arena smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem "$data/matches" -Recurse -Filter result.json | Get-Content | Write-Host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tank-AI-Arena-Windows-x64
+          path: arena/dist/*.zip
+          if-no-files-found: error
