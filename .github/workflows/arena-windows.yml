@@ -17,7 +17,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,11 +29,15 @@ jobs:
           if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6b235eb4edc0d77f399b8d3bc2eb08ce7d3b3b93') {
             throw "GPT-6.2 source differs from the pinned v3 submission"
           }
+          if ((git hash-object arena/contestants/doubao/bot.rs) -ne '9483de71d2f5d9c78f476832e2ce7556dbd7935c') {
+            throw "Doubao source differs from the pinned bot/doubao submission"
+          }
           rustup default stable-x86_64-pc-windows-msvc
           cargo test --release --locked
           cargo test --release --locked --manifest-path arena/Cargo.toml
           cargo build --release --locked --manifest-path arena/Cargo.toml --bins
           python arena/scripts/make_release.py --bin-dir arena/target/release
+          python arena/scripts/package_plugin.py --exe arena/target/release/doubao-v1.exe --manifest arena/contestants/doubao/manifest.json --readme arena/contestants/doubao/README.md --assets-root arena/contestants/doubao --out arena/dist/Doubao-v1-plugin.zip
       - name: Test the distributed Windows archives
         id: validate-packages
         shell: pwsh
@@ -55,6 +59,18 @@ jobs:
           Get-ChildItem $melee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
           if ($p.ExitCode -ne 0) { throw "Ten-tank smoke failed with exit code $($p.ExitCode)" }
           Copy-Item (Join-Path $melee "free-for-all.json") arena/dist/free-for-all.json
+          $doubaoZip = (Resolve-Path arena/dist/Doubao-v1-plugin.zip).Path
+          $doubaoData = Join-Path $root "doubao"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$doubaoZip`" `"$doubaoData`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $doubaoData -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "Doubao 1v1 smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem "$doubaoData/matches" -Recurse -Filter result.json | Get-Content | Write-Host
+          $doubaoMelee = Join-Path $root "doubao-free-for-all"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-ffa `"$doubaoZip`" `"$doubaoMelee`"" -Wait -PassThru
+          Get-ChildItem $doubaoMelee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+          if ($p.ExitCode -ne 0) { throw "Doubao ten-tank smoke failed with exit code $($p.ExitCode)" }
       - name: Open the desktop and start a live match
         shell: pwsh
         run: |
