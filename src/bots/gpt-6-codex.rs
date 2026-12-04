@@ -140,7 +140,7 @@ fn quality(board: &Board, p: Point, a: f64, target: Point, velocity: Point) -> f
             return 0.;
         }
         let t = t as f64;
-        let lead = advance(target, velocity, t.min(14.));
+        let lead = advance(target, velocity, (t + 1.).min(14.));
         let miss = (distance(ray.p, target) / s).min(distance(ray.p, lead) / s + 0.025);
         best = best.max((1. - miss / 0.23).clamp(0., 1.) / (1. + t * 0.048));
     }
@@ -185,7 +185,7 @@ fn next_pose(
     };
     let change = turn as f64 * t.turn_speed;
     let proposed = advance(p, direction(a + change * 0.6), speed);
-    let p = if board.clear(proposed, board.scale * 0.185) {
+    let p = if board.clear(proposed, board.scale * 0.16) || !board.clear(p, board.scale * 0.16) {
         proposed
     } else {
         p
@@ -203,6 +203,8 @@ pub struct Gpt6Codex {
     board: Option<Board>,
     previous: Option<Point>,
     aim: Option<f64>,
+    anchor: Option<Point>,
+    last_progress: u32,
 }
 impl Bot for Gpt6Codex {
     fn decide(&mut self, o: &Observation) -> Action {
@@ -215,23 +217,54 @@ impl Bot for Gpt6Codex {
         let angle = t.rotation - 90.;
         let old = self.previous.replace(enemy).unwrap_or(enemy);
         let v = (enemy.0 - old.0, enemy.1 - old.1);
-        if o.tick % 4 == 0 || self.previous == None {
+        if o.tick % 3 == 0 {
             self.aim = None;
             if e.alive && distance(p, enemy) < 5.5 * s {
-                let mut value = 0.14;
+                let mut value = 0.11;
                 for i in 0..36 {
                     let a = i as f64 * 10.;
-                    let q = quality(b, p, a, enemy, v) / (1. + delta(a, angle).abs() * 0.007);
-                    if q > value {
+                    let shot = quality(b, p, a, enemy, v);
+                    let q = shot / (1. + delta(a, angle).abs() * 0.007);
+                    if q > value && shot > 0.22 {
                         value = q;
                         self.aim = Some(a)
                     }
                 }
             }
         }
-        let waypoint = b.waypoint(p, enemy);
+        if self
+            .anchor
+            .map_or(true, |anchor| distance(p, anchor) > 0.36 * s)
+        {
+            self.anchor = Some(p);
+            self.last_progress = o.tick;
+        }
+        // Regain turning clearance at a blocked corridor entrance.
+        let stalled = o.tick - self.last_progress;
+        let recenter = stalled % 80 >= 32;
+        if recenter && stalled >= 80 {
+            self.aim = None;
+        }
+        let waypoint = if recenter && distance(p, b.center(b.cell(p))) > 0.12 * s {
+            b.center(b.cell(p))
+        } else {
+            b.waypoint(p, enemy)
+        };
         let desired = self.aim.unwrap_or_else(|| heading(p, waypoint));
-        let danger = threats(o, b);
+        let mut danger = threats(o, b);
+        // A loaded enemy already pointing at us may fire on this tick.
+        if e.alive
+            && e.trigger_released
+            && e.bullets_fired < o.max_bullets
+            && distance(enemy, p) < 2.4 * s
+            && delta(heading(enemy, p), e.rotation - 90.).abs() < 24.
+        {
+            let mut r = Ray::shot(enemy, e.rotation - 90., s);
+            for row in danger.iter_mut().take(16).skip(1) {
+                r.step(&b.grid);
+                row.push(r.p);
+            }
+        }
         let mut best = f64::NEG_INFINITY;
         let mut action = Action::IDLE;
         for turn in [-1, 0, 1] {
@@ -255,6 +288,12 @@ impl Bot for Gpt6Codex {
                     score += (distance(p, waypoint) - distance(next, waypoint)) / s * 23.;
                 } else {
                     score -= throttle.abs() as f64 * 0.12;
+                    if e.alive && distance(p, enemy) < 2.0 * s {
+                        // Prefer closing while the enemy must still turn to face us.
+                        let exposure = delta(heading(enemy, p), e.rotation - 90.).abs();
+                        score += (distance(p, enemy) - distance(next, enemy)) / s
+                            * (exposure / 18.).min(5.);
+                    }
                 }
                 // Evaluate straight escape and sustained turning. Replan after one tick.
                 let mut risk = 0f64;
@@ -264,10 +303,22 @@ impl Bot for Gpt6Codex {
                         (pos, a) = next_pose(b, t, pos, a, throttle, if i < 5 { turn } else { 0 });
                     }
                     for &bullet in row {
-                        let d = distance(pos, bullet) / s;
-                        if d < 0.40 {
-                            risk = risk.max((0.40 - d) * 110. / (1. + i as f64 * 0.085));
+                        let offset = ((bullet.0 - pos.0) / s, (bullet.1 - pos.1) / s);
+                        if offset.0.abs() > 0.42 || offset.1.abs() > 0.42 {
+                            continue;
                         }
+                        let axis = direction(a);
+                        let along = offset.0 * axis.0 + offset.1 * axis.1;
+                        let across = (offset.1 * axis.0 - offset.0 * axis.1).abs();
+                        let hull = (along.abs() - 0.223).max(across - 0.168);
+                        let barrel = (along - 0.303).max(-along).max(across - 0.047);
+                        let gap = hull.min(barrel);
+                        let penalty = if gap < 0.025 {
+                            23. + (-gap) * 42.
+                        } else {
+                            (0.15 - gap).max(0.) * 85.
+                        };
+                        risk = risk.max(penalty / (1. + i as f64 * 0.085));
                     }
                 }
                 score -= risk;
