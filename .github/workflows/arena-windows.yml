@@ -29,11 +29,16 @@ jobs:
           if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6b235eb4edc0d77f399b8d3bc2eb08ce7d3b3b93') {
             throw "GPT-6.2 source differs from the pinned v3 submission"
           }
+          if ((git hash-object arena/contestants/kimi/bot.rs) -ne 'a830a5bc021615ecae376a6a871872065f54a71c') {
+            throw "Kimi source differs from the pinned bot/kimi submission"
+          }
           rustup default stable-x86_64-pc-windows-msvc
           cargo test --release --locked
           cargo test --release --locked --manifest-path arena/Cargo.toml
+          cargo test --release --locked --manifest-path arena/Cargo.toml --bin kimi-v1
           cargo build --release --locked --manifest-path arena/Cargo.toml --bins
           python arena/scripts/make_release.py --bin-dir arena/target/release
+          python arena/scripts/package_plugin.py --exe arena/target/release/kimi-v1.exe --manifest arena/contestants/kimi/manifest.json --readme arena/contestants/kimi/README.md --assets-root arena/contestants/kimi --out arena/dist/Kimi-v1-plugin.zip
       - name: Test the distributed Windows archives
         id: validate-packages
         shell: pwsh
@@ -49,6 +54,21 @@ jobs:
             throw "Arena smoke failed with exit code $($p.ExitCode)"
           }
           Get-ChildItem "$data/matches" -Recurse -Filter result.json | Get-Content | Write-Host
+          $kimiZip = (Resolve-Path arena/dist/Kimi-v1-plugin.zip).Path
+          $kimiData = Join-Path $root "kimi-data"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$kimiZip`" `"$kimiData`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $kimiData -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "Kimi 1v1 smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem "$kimiData/matches" -Recurse -Filter result.json | Get-Content | Write-Host
+          $kimiMelee = Join-Path $root "kimi-ffa"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-ffa `"$kimiZip`" `"$kimiMelee`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $kimiMelee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "Kimi ten-tank smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem $kimiMelee -Recurse -Include smoke-error.txt,free-for-all.json | Get-Content | Write-Host
           Copy-Item (Join-Path $data "spectator.json") arena/dist/spectator.json
           $melee = Join-Path $root "free-for-all"
           $p = Start-Process -FilePath $exe -ArgumentList "--smoke-ffa `"$zip`" `"$melee`"" -Wait -PassThru

@@ -35,3 +35,7 @@ path = "src/main.rs"
 [[bin]]
 name = "gpt62-v3"
 path = "src/bin/gpt62.rs"
+
+[[bin]]
+name = "kimi-v1"
+path = "src/bin/kimi.rs"
