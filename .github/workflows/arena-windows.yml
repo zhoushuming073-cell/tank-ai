@@ -49,6 +49,11 @@ jobs:
           }
           Get-ChildItem "$data/matches" -Recurse -Filter result.json | Get-Content | Write-Host
           Copy-Item (Join-Path $data "spectator.json") arena/dist/spectator.json
+      - name: Open the desktop and start a live match
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
+          arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-user")
       - uses: actions/upload-artifact@v4
         with:
           name: Tank-AI-Arena-Windows-x64
