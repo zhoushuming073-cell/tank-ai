@@ -24,4 +24,4 @@ kf_engine = { path = "$root/killfield/engine" }
 EOF
 cp tests/support/gpt_6_codex_matches.rs "$bench/tests/matches.rs"
 export CODEX_BOT_SOURCE="$root/src/bots/gpt-6-codex.rs"
-cargo test --quiet --release --manifest-path "$bench/Cargo.toml" --test matches -- --exact benchmark --nocapture
+cargo test --quiet --release --manifest-path "$bench/Cargo.toml" --test matches -- --exact "${1:-benchmark}" --nocapture
