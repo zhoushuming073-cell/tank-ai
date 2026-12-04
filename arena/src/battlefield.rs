@@ -283,7 +283,7 @@ unsafe fn draw(dc: HDC, bounds: RECT, scene: &Scene) {
         drop(paint);
 
         let face: Vec<_> = "Segoe UI".encode_utf16().chain([0]).collect();
-        let make_font = |height, weight| CreateFontW(
+        let make_font = |height: i32, weight: i32| CreateFontW(
             -height, 0, 0, 0, weight, 0, 0, 0,
             DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr(),
         );
