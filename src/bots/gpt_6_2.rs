@@ -11,6 +11,7 @@ const WIDTH: usize = 16;
 const TAIL: usize = 8;
 const SAFE_H: usize = H + TAIL;
 const MODE_COUNT: usize = 9;
+const AIM_MAX_DELAY: usize = 18;
 const SHOT_H: usize = 90;
 const MOVES: [(i8,i8);9] = [
     (0,0),(1,0),(1,-1),(1,1),(0,-1),(0,1),(-1,0),(-1,-1),(-1,1)
@@ -24,6 +25,7 @@ impl V {
     fn sub(self,b:Self)->Self { Self::new(self.x-b.x,self.y-b.y) }
     fn mul(self,k:f64)->Self { Self::new(self.x*k,self.y*k) }
     fn norm(self)->f64 { self.x.hypot(self.y) }
+    fn dist2(self,b:Self)->f64 { let d=self.sub(b);d.x*d.x+d.y*d.y }
     fn dist(self,b:Self)->f64 { self.sub(b).norm() }
 }
 fn heading(a:f64)->V { let r=(a-90.0).to_radians(); V::new(r.cos(),r.sin()) }
@@ -117,7 +119,7 @@ fn threats(g:&WallGrid,o:&Observation<'_>,enemy:&TankView,paths:&[Vec<Pose>],wei
 fn danger(p:Pose,s:f64,scale:f64,ts:&[Threat])->f64 {
     let mut cost=0.0;
     for t in ts {
-        if p.p.dist(t.p)>0.65*scale {continue;}
+        if p.p.dist2(t.p)>(0.65*scale).powi(2) {continue;}
         let d=shape_dist(p,s,t.p)/scale;
         if d<=0.0 {cost+=t.weight*(250.0-60.0*d);}
         else if d<0.18 {cost+=t.weight*9.0*(1.0-d/0.18).powi(2);}
@@ -176,23 +178,34 @@ fn clear(g:&WallGrid,a:V,b:V,scale:f64)->bool {
     (1..steps).all(|i| !wall(g,a.add(d.mul(i as f64/steps as f64))))
 }
 
-/// Finite-mode Bayesian action filter inspired by IMM tracking.
-/// The Markov transition mixes persistence with a uniform switch prior.
-/// Likelihood uses exact one-tick pose prediction rather than raw velocity.
-fn update_modes(scratch:&mut Game,prev:Pose,current:Pose,t:&TankView,scale:f64,
-                prior:[f64;MODE_COUNT])->[f64;MODE_COUNT] {
+/// Online EM for the latent uniform-refresh event in the action HMM.
+/// The refresh event can also select the same action; it is not the
+/// probability of a visibly different action.
+fn posterior(prior:[f64;MODE_COUNT],like:[f64;MODE_COUNT],refresh:&mut f64)->[f64;MODE_COUNT] {
+    let q=*refresh;
     let mut post=[0.0;MODE_COUNT];
+    let mut z=0.0;
+    for i in 0..MODE_COUNT {
+        post[i]=((1.0-q)*prior[i]+q/MODE_COUNT as f64)*like[i];
+        z+=post[i];
+    }
+    if z<=1e-15 {return [1.0/MODE_COUNT as f64;MODE_COUNT];}
+    let uniform_evidence=like.iter().sum::<f64>()/MODE_COUNT as f64;
+    let event=(q*uniform_evidence/z).clamp(0.0,1.0);
+    *refresh=(0.96*q+0.04*event).clamp(0.03,0.75);
+    for p in &mut post {*p/=z;}
+    post
+}
+fn update_modes(scratch:&mut Game,prev:Pose,current:Pose,t:&TankView,scale:f64,
+                prior:[f64;MODE_COUNT],refresh:&mut f64)->[f64;MODE_COUNT] {
+    let mut like=[0.0;MODE_COUNT];
     for (i,&m) in MOVES.iter().enumerate() {
         let q=advance(scratch,prev,t,m);
         let dp=q.p.dist(current.p)/(0.035*scale).max(0.01);
         let da=delta(q.a,current.a)/4.0;
-        let loss=(dp*dp+da*da).min(60.0);
-        post[i]=(0.80*prior[i]+0.20/MODE_COUNT as f64)*(-0.5*loss).exp();
+        like[i]=(-0.5*(dp*dp+da*da).min(60.0)).exp();
     }
-    let sum:f64=post.iter().sum();
-    if sum<=1e-15 {return [1.0/MODE_COUNT as f64;MODE_COUNT];}
-    for p in &mut post {*p/=sum;}
-    post
+    posterior(prior,like,refresh)
 }
 
 /// Model scenarios include reverse and turn-in-place, not merely forward motion.
@@ -202,10 +215,15 @@ fn enemy_paths(scratch:&mut Game,t:&TankView)->Vec<Vec<Pose>> {
     let mut paths=Vec::with_capacity(MODE_COUNT);
     for &m in &MOVES {
         let mut p=pose(t);let mut path=vec![p];
-        for k in 1..=SHOT_H+1 {
+        for k in 1..=SHOT_H+1+AIM_MAX_DELAY {
             let u=if k<=8 {m}else{(m.0,0)};
-            p=advance(scratch,p,t,u);
+            // Stationary fixed points under the straightened control can
+            // be filled without repeating the same exact physics transition.
+            let old=p;p=advance(scratch,p,t,u);
             path.push(p);
+            if k>8 && p.p.dist2(old.p)==0.0 && delta(p.a,old.a)==0.0 {
+                path.resize(SHOT_H+2+AIM_MAX_DELAY,p);break;
+            }
         }
         paths.push(path);
     }
@@ -216,7 +234,7 @@ fn enemy_paths(scratch:&mut Game,t:&TankView)->Vec<Vec<Pose>> {
 /// A projectile is consumed on a hit, so later contacts in that scenario do not count.
 /// Known self-hits during the planned movement prefix disqualify the shot.
 fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
-              weights:&[f64;MODE_COUNT],own:&[Pose],own_scale:f64,limit:usize)->f64 {
+              weights:&[f64;MODE_COUNT],own:&[Pose],own_scale:f64,limit:usize,delay:usize)->f64 {
     let mut ray=Ray::shot(p,scale);
     let mut values=[0.0f64;MODE_COUNT];
     let mut hit=[false;MODE_COUNT];
@@ -226,7 +244,7 @@ fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
         let discount=1.0/(1.0+0.032*i as f64);
         if ray.bounced && i+1<own.len() {
             let q=own[i+1];
-            if ray.p.dist(q.p)<scale*0.65 {
+            if ray.p.dist2(q.p)<(scale*0.65).powi(2) {
                 let d=shape_dist(q,own_scale,ray.p)/scale;
                 if d<=0.0 {return -3.0;}
                 if d<0.065 {self_risk=self_risk.max(0.50*(1.0-d/0.065));}
@@ -235,8 +253,8 @@ fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
         for (j,path) in paths.iter().enumerate() {
             if hit[j] {continue;}
             // The target already moved on the firing tick.
-            let ep=path[(i+1).min(path.len()-1)];
-            if ray.p.dist(ep.p)>scale*0.65 {continue;}
+            let ep=path[(i+1+delay).min(path.len()-1)];
+            if ray.p.dist2(ep.p)>(scale*0.65).powi(2) {continue;}
             let d=shape_dist(ep,enemy.display_scale,ray.p)/scale;
             if d<=0.0 {values[j]=discount;hit[j]=true;}
             else if d<0.12 {values[j]=values[j].max(0.18*discount*(1.0-d/0.12));}
@@ -248,9 +266,21 @@ fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
 }
 
 #[derive(Clone)]
-struct Node { p:Pose, cost:f64, rank:f64, first:usize, path:Vec<Pose>, last:usize, hit_at:usize }
+struct Node {
+    p:Pose, cost:f64, rank:f64, first:usize, path:[Pose;SAFE_H+1],
+    controls:[usize;SAFE_H], len:usize, last:usize, hit_at:usize,
+}
+impl Node {
+    fn root(p:Pose,last:usize)->Self {
+        Self{p,cost:0.0,rank:0.0,first:0,path:[p;SAFE_H+1],
+             controls:[last;SAFE_H],len:0,last,hit_at:SAFE_H+1}
+    }
+    fn push(&mut self,p:Pose,idx:usize) {
+        self.p=p;self.controls[self.len]=idx;self.len+=1;self.path[self.len]=p;
+    }
+}
 fn known_hit(p:Pose,s:f64,scale:f64,ts:&[Threat])->bool {
-    ts.iter().any(|t|t.weight>=1.0 && p.p.dist(t.p)<0.65*scale && shape_dist(p,s,t.p)<=0.0)
+    ts.iter().any(|t|t.weight>=1.0 && p.p.dist2(t.p)<(0.65*scale).powi(2) && shape_dist(p,s,t.p)<=0.0)
 }
 fn node_cmp(a:&Node,b:&Node)->std::cmp::Ordering {
     b.hit_at.cmp(&a.hit_at).then_with(||a.rank.total_cmp(&b.rank))
@@ -276,9 +306,11 @@ pub struct Gpt62 {
     modes:[f64;MODE_COUNT],
     aim:Option<(f64,f64)>,
     last_move:usize,
+    refresh:f64,
+    previous_plan:Option<[usize;SAFE_H]>,
 }
 impl Default for Gpt62 {
-    fn default()->Self { Self{scratch:None,previous_enemy:None,modes:[1.0/MODE_COUNT as f64;MODE_COUNT],aim:None,last_move:0} }
+    fn default()->Self { Self{scratch:None,previous_enemy:None,modes:[1.0/MODE_COUNT as f64;MODE_COUNT],aim:None,last_move:0,refresh:0.20,previous_plan:None} }
 }
 impl Gpt62 { pub fn new()->Self {Self::default()} }
 
@@ -293,7 +325,7 @@ impl Bot for Gpt62 {
             local.scale=o.scale;
             local.frozen=false;
             self.scratch=Some(local);
-            self.previous_enemy=None;self.modes=[1.0/MODE_COUNT as f64;MODE_COUNT];self.aim=None;self.last_move=0;
+            self.previous_enemy=None;self.modes=[1.0/MODE_COUNT as f64;MODE_COUNT];self.aim=None;self.last_move=0;self.refresh=0.20;self.previous_plan=None;
         }
         let scratch=self.scratch.as_mut().unwrap();
         let grid=scratch.wall_grid.clone();
@@ -301,7 +333,7 @@ impl Bot for Gpt62 {
         let p=pose(me);let e=pose(en);
         if en.alive {
             if let Some(prev)=self.previous_enemy {
-                self.modes=update_modes(scratch,prev,e,en,o.scale,self.modes);
+                self.modes=update_modes(scratch,prev,e,en,o.scale,self.modes,&mut self.refresh);
             }
         }
         self.previous_enemy=Some(e);
@@ -311,16 +343,21 @@ impl Bot for Gpt62 {
         if !en.alive {self.aim=None;}
         else if o.tick%5==0 {
             let mut best=(p.a,0.0f64);
-            // Sample legal turn lattice and nearby exact direct angle.
-            let direct=angle(e.p.sub(p.p));
-            for a in (0..36).map(|i|10.0*i as f64).chain([p.a,direct]) {
-                let q=shot_value(g,Pose{p:p.p,a},o.scale,en,&paths,&self.modes,&[p;H+1],me.display_scale,SHOT_H)
-                    -0.07*delta(a,p.a).abs()/180.0;
-                if q>best.1 {best=(a,q);}
+            // Score headings reached by legal turns, including target motion
+            // during the turn. Avoid treating a 180-degree turn as instant.
+            for direction in [-1i8,1] {
+                let mut q=p;
+                for delay in 0..=AIM_MAX_DELAY {
+                    if delay>0 {q=advance(scratch,q,me,(0,direction));}
+                    if direction==1 && delay==0 {continue;}
+                    let value=shot_value(g,q,o.scale,en,&paths,&self.modes,&[q;H+1],me.display_scale,SHOT_H,delay)
+                        /(1.0+0.045*delay as f64);
+                    if value>best.1 {best=(q.a,value);}
+                }
             }
-            self.aim=if best.1>0.12 {Some(best)}else{None};
+            self.aim=if best.1>0.10 {Some(best)}else{None};
         }
-        let mut beam=vec![Node{p,cost:0.0,rank:0.0,first:0,path:vec![p],last:self.last_move,hit_at:SAFE_H+1}];
+        let mut beam=vec![Node::root(p,self.last_move)];
         let mut elapsed=0;
         for (depth,&block) in BLOCKS.iter().enumerate() {
             let mut next=Vec::with_capacity(beam.len()*MOVES.len());
@@ -330,18 +367,18 @@ impl Bot for Gpt62 {
                     if depth==0 {n.first=idx;}
                     n.cost+=if idx==n.last {0.0}else{0.025};
                     n.last=idx;
+                    let mut tc=0.0;
                     for k in 1..=block {
-                        let old=n.p;n.p=advance(scratch,n.p,me,mv);
+                        let old=n.p;let q=advance(scratch,n.p,me,mv);n.push(q,idx);
                         let t=elapsed+k;
                         if known_hit(n.p,me.display_scale,o.scale,&forecast[t]) {n.hit_at=n.hit_at.min(t);}
                         let risk=danger(n.p,me.display_scale,o.scale,&forecast[t]);
                         n.cost+=risk*(1.0-0.025*t as f64);
                         if mv.0!=0 && n.p.p.dist(old.p)<me.backup_speed*0.15 {n.cost+=0.06;}
                         // Stage cost maintains progress rather than just terminal proximity.
-                        if k==block {n.cost+=0.035*block as f64*tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);}
-                        n.path.push(n.p);
+                        if k==block {tc=tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);n.cost+=0.035*block as f64*tc;}
                     }
-                    n.rank=n.cost+tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);
+                    n.rank=n.cost+tc;
                     next.push(n);
                 }
             }
@@ -355,19 +392,41 @@ impl Bot for Gpt62 {
             }
             if kept.is_empty(){break;} beam=kept;
         }
+        // Re-evaluate the shifted winning plan under the NEW observation.
+        // Keep it as an extra candidate even if ordinary beam pruning would
+        // discard its intermediate states. It never bypasses the risk order.
+        if let Some(previous)=self.previous_plan {
+            let mut n=Node::root(p,self.last_move);
+            n.first=previous[1];
+            let mut tick=0;
+            for &block in &BLOCKS {
+                for _ in 0..block {
+                    let idx=previous[tick+1];let mv=MOVES[idx];
+                    if idx!=n.last {n.cost+=0.025;}
+                    n.last=idx;
+                    let old=n.p;let q=advance(scratch,n.p,me,mv);n.push(q,idx);
+                    tick+=1;
+                    if known_hit(n.p,me.display_scale,o.scale,&forecast[tick]) {n.hit_at=n.hit_at.min(tick);}
+                    n.cost+=danger(n.p,me.display_scale,o.scale,&forecast[tick])*(1.0-0.025*tick as f64);
+                    if mv.0!=0 && n.p.p.dist(old.p)<me.backup_speed*0.15 {n.cost+=0.06;}
+                }
+                let tc=tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);
+                n.cost+=0.035*block as f64*tc;n.rank=n.cost+tc;
+            }
+            beam.push(n);beam.sort_by(node_cmp);
+        }
         // Terminal viability screen: require a feasible constant-control
         // escape continuation, rather than ending the horizon next to a
         // projectile that will arrive just outside it.
         if forecast[H+1..].iter().any(|ts| ts.iter().any(|t| t.weight>=1.0)) {
             for node in &mut beam {
                 let mut best:Option<Node>=None;
-                for &mv in &MOVES {
+                for (idx,&mv) in MOVES.iter().enumerate() {
                     let mut n=node.clone();
                     for t in H+1..=SAFE_H {
-                        n.p=advance(scratch,n.p,me,mv);
+                        let q=advance(scratch,n.p,me,mv);n.push(q,idx);
                         if known_hit(n.p,me.display_scale,o.scale,&forecast[t]) {n.hit_at=n.hit_at.min(t);}
                         n.cost+=0.35*danger(n.p,me.display_scale,o.scale,&forecast[t]);
-                        n.path.push(n.p);
                     }
                     n.rank=node.rank+(n.cost-node.cost);
                     if best.as_ref().map_or(true,|b|node_cmp(&n,b).is_lt()){best=Some(n);}
@@ -385,7 +444,7 @@ impl Bot for Gpt62 {
                 // Never trade a large predicted collision cost for a shot.
                 if n.hit_at<beam[0].hit_at || n.rank>beam[0].rank+2.0 {continue;}
                 let q=n.path[1];
-                let value=shot_value(g,q,o.scale,en,&paths,&self.modes,&n.path,me.display_scale,SHOT_H);
+                let value=shot_value(g,q,o.scale,en,&paths,&self.modes,&n.path[..=n.len],me.display_scale,SHOT_H,0);
                 if value>threshold {
                     let adjusted=n.rank-2.0*(value-threshold);
                     if adjusted<objective {objective=adjusted;selected=i;fire=true;}
@@ -394,6 +453,10 @@ impl Bot for Gpt62 {
         }
         let idx=beam[selected].first;let mv=MOVES[idx];
         self.last_move=idx;
+        let n=&beam[selected];
+        let mut controls=n.controls;
+        for k in n.len..SAFE_H {controls[k]=controls[n.len-1];}
+        self.previous_plan=Some(controls);
         Action::new(mv.0,mv.1,fire)
     }
 }
@@ -419,7 +482,7 @@ mod tests {
         assert!((r.p.x-50.0*4.5/16.0).abs()<1e-9);
     }
     #[test] fn risk_order_is_lexicographic() {
-        let node=|hit_at,rank|Node{p:Pose::default(),cost:0.0,rank,first:0,path:vec![],last:0,hit_at};
+        let node=|hit_at,rank|{let mut n=Node::root(Pose::default(),0);n.hit_at=hit_at;n.rank=rank;n};
         assert_eq!(node_cmp(&node(SAFE_H+1,100.0),&node(3,0.0)),std::cmp::Ordering::Less);
         assert_eq!(node_cmp(&node(8,100.0),&node(3,0.0)),std::cmp::Ordering::Less);
         assert_eq!(BLOCKS.iter().sum::<usize>(),H);
@@ -429,9 +492,22 @@ mod tests {
         g.wall_grid=Arc::new(WallGrid::new(&[],0.0,50.0));g.scale=50.0;g.frozen=false;
         let t=TankView{x:100.0,y:100.0,rotation:0.0,alive:true,forward_speed:4.0,backup_speed:2.5,turn_speed:10.0,display_scale:0.275,bullets_fired:0,trigger_released:true};
         let p=pose(&t);let q=advance(&mut g,p,&t,(1,0));
-        let w=update_modes(&mut g,p,q,&t,50.0,[1.0/MODE_COUNT as f64;MODE_COUNT]);
+        let mut refresh=0.20;
+        let w=update_modes(&mut g,p,q,&t,50.0,[1.0/MODE_COUNT as f64;MODE_COUNT],&mut refresh);
         assert!((q.p.y-96.0).abs()<1e-8);
         assert!(w[1]>w[0] && w[1]>w[6]);
         assert!((w.iter().sum::<f64>()-1.0).abs()<1e-10);
+    }
+    #[test] fn refresh_learns_switches() {
+        let mut q=0.20;let mut prior=[0.0;MODE_COUNT];prior[0]=1.0;
+        let mut same=[0.0;MODE_COUNT];same[0]=1.0;
+        let _=posterior(prior,same,&mut q);assert!(q<0.20);
+        let before=q;let mut changed=[0.0;MODE_COUNT];changed[6]=1.0;
+        let w=posterior(prior,changed,&mut q);assert!(q>before);assert_eq!(w[6],1.0);
+    }
+    #[test] fn node_tracks_controls_and_poses() {
+        let mut n=Node::root(Pose::default(),0);
+        let p=Pose{p:V::new(4.0,5.0),a:10.0};n.push(p,3);
+        assert_eq!(n.len,1);assert_eq!(n.controls[0],3);assert_eq!(n.path[1].p.x,4.0);
     }
 }
