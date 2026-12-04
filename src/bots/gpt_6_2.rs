@@ -1,14 +1,16 @@
 //! GPT-6.2 entry: deterministic ricochet-aware receding-horizon controller.
 //! All inputs come from the public Observation. The engine is never mutated.
 use crate::{Action, Bot, Observation, TankView};
-use kf_engine::{constants as c, maze::WallGrid, game::{
-    HIT_POINTS_FRONT, HIT_POINTS_REAR, HIT_POINTS_LEFT, HIT_POINTS_RIGHT,
-}};
+use kf_engine::{constants as c, maze::WallGrid, game::{Game, tank_update}};
+use std::sync::Arc;
 use std::collections::VecDeque;
 
-const H: usize = 20;
-const BLOCK: usize = 4;
-const WIDTH: usize = 12;
+const H: usize = 24;
+const BLOCKS: [usize;7] = [1,3,4,4,4,4,4];
+const WIDTH: usize = 16;
+const TAIL: usize = 8;
+const SAFE_H: usize = H + TAIL;
+const MODE_COUNT: usize = 9;
 const SHOT_H: usize = 90;
 const MOVES: [(i8,i8);9] = [
     (0,0),(1,0),(1,-1),(1,1),(0,-1),(0,1),(-1,0),(-1,-1),(-1,1)
@@ -32,39 +34,21 @@ fn delta(a:f64,b:f64)->f64 { (a-b+180.0).rem_euclid(360.0)-180.0 }
 struct Pose { p:V, a:f64 }
 fn pose(t:&TankView)->Pose { Pose{p:V::new(t.x,t.y),a:t.rotation} }
 fn wall(g:&WallGrid,p:V)->bool { g.hit(p.x,p.y) }
-fn valid(g:&WallGrid,p:Pose,s:f64)->bool {
-    let (sn,co)=p.a.to_radians().sin_cos();
-    for ring in [&HIT_POINTS_FRONT[..],&HIT_POINTS_REAR[..],&HIT_POINTS_LEFT[..],&HIT_POINTS_RIGHT[..]] {
-        for &[x,y] in ring {
-            if g.hit(p.p.x+s*(x*co-y*sn),p.p.y+s*(x*sn+y*co)) { return false; }
-        }
-    }
-    true
-}
-/// Optimistic motion, then conservative substep/contact approximation.
-/// The exact engine additionally resolves small overlaps and wall alignment.
-fn advance(g:&WallGrid,p:Pose,t:&TankView,m:(i8,i8))->Pose {
-    let mut q=p;
-    let speed=if m.0>0 {t.forward_speed} else if m.0<0 {-t.backup_speed} else {0.0};
-    let n=c::TANK_MOVE_STEPS;
-    let da=t.turn_speed*m.1 as f64/n as f64;
-    let ds=speed/n as f64;
-    for _ in 0..n { q.a+=da; q.p=q.p.add(heading(q.a).mul(ds)); }
-    if valid(g,q,t.display_scale) { return q; }
-    q=p;
-    for _ in 0..n {
-        let mut r=q; r.a+=da;
-        if valid(g,r,t.display_scale) { q=r; }
-        let v=heading(q.a).mul(ds);
-        r=q; r.p=r.p.add(v);
-        if valid(g,r,t.display_scale) { q=r; continue; }
-        // Try tangential contact movement instead of allowing penetration.
-        let mut x=q; x.p.x+=0.8*v.x;
-        let mut y=q; y.p.y+=0.8*v.y;
-        let vx=valid(g,x,t.display_scale); let vy=valid(g,y,t.display_scale);
-        if vx && (!vy || v.x.abs()>v.y.abs()) {q=x;} else if vy {q=y;}
-    }
-    q
+/// Private forward model constructed solely from public observations.
+/// Only the public wall geometry and observed tank attributes are used.
+/// The fixed local seed is unrelated to the match seed. No local Game::step.
+fn advance(scratch:&mut Game,p:Pose,t:&TankView,m:(i8,i8))->Pose {
+    let q=&mut scratch.tanks[0];
+    q.x=p.p.x;q.y=p.p.y;q.rotation=p.a;q.alive=true;
+    q.forward_speed=t.forward_speed;q.backup_speed=t.backup_speed;
+    q.turn_speed=t.turn_speed;q.display_scale=t.display_scale;
+    q.forward=m.0>0;q.backup=m.0<0;q.turn_left=m.1<0;q.turn_right=m.1>0;
+    q.forward_amount=None;q.backup_amount=None;
+    q.turn_left_amount=None;q.turn_right_amount=None;
+    q.fire=false;
+    tank_update(scratch,0);
+    let q=&scratch.tanks[0];
+    Pose{p:V::new(q.x,q.y),a:q.rotation}
 }
 
 /// Signed distance to the actual base + barrel union (negative means inside).
@@ -106,23 +90,25 @@ impl Ray {
 #[derive(Clone,Copy)]
 struct Threat { p:V, weight:f64 }
 type Forecast = Vec<Vec<Threat>>;
-fn threats(g:&WallGrid,o:&Observation<'_>,enemy:&TankView)->Forecast {
-    let mut f=vec![Vec::new();H+1];
+fn threats(g:&WallGrid,o:&Observation<'_>,enemy:&TankView,paths:&[Vec<Pose>],weights:&[f64;MODE_COUNT])->Forecast {
+    let mut f=vec![Vec::new();SAFE_H+1];
     for b in o.bullets {
         let mut r=Ray{p:V::new(b.x,b.y),v:V::new(b.x_speed,b.y_speed),bounced:b.has_bounced};
-        for i in 1..=H.min(b.lifetime.max(0) as usize) {
+        for i in 1..=SAFE_H.min(b.lifetime.max(0) as usize) {
             r.step(g);
             if b.deadly==0 && (b.owner!=o.seat || r.bounced) { f[i].push(Threat{p:r.p,weight:1.0}); }
         }
     }
-    // A small anticipatory cost for plausible next-tick enemy shots.
+    // Scenarios use the actual post-motion muzzle position. A held trigger
+    // must first release, so the earliest new projectile is one tick later.
     if enemy.alive && enemy.bullets_fired<o.max_bullets {
-        for offset in [-enemy.turn_speed,0.0,enemy.turn_speed] {
-            let mut p=pose(enemy); p.a+=offset;
-            let mut r=Ray::shot(p,o.scale);
-            for i in 2..=H {
+        let fire_tick=if enemy.trigger_released {1}else{2};
+        for (mode,path) in paths.iter().enumerate() {
+            let mut r=Ray::shot(path[fire_tick],o.scale);
+            let weight=0.30*(0.65*weights[mode]+0.35/MODE_COUNT as f64);
+            for i in fire_tick+1..=SAFE_H {
                 r.step(g);
-                f[i].push(Threat{p:r.p,weight:if offset==0.0 {0.14} else {0.06}});
+                f[i].push(Threat{p:r.p,weight});
             }
         }
     }
@@ -190,65 +176,85 @@ fn clear(g:&WallGrid,a:V,b:V,scale:f64)->bool {
     (1..steps).all(|i| !wall(g,a.add(d.mul(i as f64/steps as f64))))
 }
 
-/// Predict several possible enemy locations, allowing velocity decay and
-/// left/right changes. Stop extrapolating at walls.
-fn enemy_paths(g:&WallGrid,t:&TankView,vel:V,scale:f64)->Vec<Vec<Pose>> {
-    let mut paths=Vec::new();
-    let cap=t.forward_speed.max(0.01);
-    let v=if vel.norm()>cap {vel.mul(cap/vel.norm())} else {vel};
-    for mode in 0..5 {
+/// Finite-mode Bayesian action filter inspired by IMM tracking.
+/// The Markov transition mixes persistence with a uniform switch prior.
+/// Likelihood uses exact one-tick pose prediction rather than raw velocity.
+fn update_modes(scratch:&mut Game,prev:Pose,current:Pose,t:&TankView,scale:f64,
+                prior:[f64;MODE_COUNT])->[f64;MODE_COUNT] {
+    let mut post=[0.0;MODE_COUNT];
+    for (i,&m) in MOVES.iter().enumerate() {
+        let q=advance(scratch,prev,t,m);
+        let dp=q.p.dist(current.p)/(0.035*scale).max(0.01);
+        let da=delta(q.a,current.a)/4.0;
+        let loss=(dp*dp+da*da).min(60.0);
+        post[i]=(0.80*prior[i]+0.20/MODE_COUNT as f64)*(-0.5*loss).exp();
+    }
+    let sum:f64=post.iter().sum();
+    if sum<=1e-15 {return [1.0/MODE_COUNT as f64;MODE_COUNT];}
+    for p in &mut post {*p/=sum;}
+    post
+}
+
+/// Model scenarios include reverse and turn-in-place, not merely forward motion.
+/// After eight ticks the sustained-turn scenario straightens; the low-probability
+/// alternatives are kept to hedge against adversarial mode switches.
+fn enemy_paths(scratch:&mut Game,t:&TankView)->Vec<Vec<Pose>> {
+    let mut paths=Vec::with_capacity(MODE_COUNT);
+    for &m in &MOVES {
         let mut p=pose(t);let mut path=vec![p];
-        for k in 1..=SHOT_H {
-            let (dv,da)=match mode {
-                0=>(V::default(),0.0),
-                1=>(v.mul((-0.025*k as f64).exp()),0.0),
-                2=>(heading(p.a).mul(cap*0.72),-t.turn_speed*0.45),
-                3=>(heading(p.a).mul(cap*0.72),t.turn_speed*0.45),
-                _=>(heading(p.a).mul(cap*0.8),0.0),
-            };
-            let trial=Pose{p:p.p.add(dv),a:p.a+da};
-            if valid(g,trial,t.display_scale){p=trial;}
-            // Guard against numerical escape through geometry.
-            if !p.p.x.is_finite() || p.p.dist(pose(t).p)>scale*30.0 {p=pose(t);}
+        for k in 1..=SHOT_H+1 {
+            let u=if k<=8 {m}else{(m.0,0)};
+            p=advance(scratch,p,t,u);
             path.push(p);
         }
         paths.push(path);
     }
     paths
 }
-/// Probability proxy based on distinct trajectories, not a calibrated model.
-/// A hit ends that hypothesis; near misses get a much smaller credit.
+
+/// Discounted first-hit objective over a mixed posterior and broad scenario prior.
+/// A projectile is consumed on a hit, so later contacts in that scenario do not count.
+/// Known self-hits during the planned movement prefix disqualify the shot.
 fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
-              own:&[Pose],own_scale:f64,limit:usize)->f64 {
+              weights:&[f64;MODE_COUNT],own:&[Pose],own_scale:f64,limit:usize)->f64 {
     let mut ray=Ray::shot(p,scale);
-    let weights=[0.25,0.32,0.14,0.14,0.15];
-    let mut values=[0.0f64;5]; let mut self_risk=0.0f64;
+    let mut values=[0.0f64;MODE_COUNT];
+    let mut hit=[false;MODE_COUNT];
+    let mut self_risk=0.0f64;
     for i in 1..=limit.min(SHOT_H) {
-        // Newly created projectile does not move in the firing tick.
         ray.step(g);
-        let discount=1.0/(1.0+0.022*i as f64);
-        for (j,path) in paths.iter().enumerate() {
-            let ep=path[i.min(path.len()-1)];
-            if ray.p.dist(ep.p)>scale*0.6 {continue;}
-            let d=shape_dist(ep,enemy.display_scale,ray.p)/scale;
-            let value=if d<=0.0 {discount} else if d<0.13 {0.28*discount*(1.0-d/0.13)}else{0.0};
-            values[j]=values[j].max(value);
-        }
-        if ray.bounced && !own.is_empty() && i<=H {
-            let q=own[(i+1).min(own.len()-1)];
+        let discount=1.0/(1.0+0.032*i as f64);
+        if ray.bounced && i+1<own.len() {
+            let q=own[i+1];
             if ray.p.dist(q.p)<scale*0.65 {
                 let d=shape_dist(q,own_scale,ray.p)/scale;
-                if d<0.035 {
-                    self_risk=self_risk.max(if d<=0.0 {2.5/(1.0+0.045*i as f64)}else{0.35});
-                }
+                if d<=0.0 {return -3.0;}
+                if d<0.065 {self_risk=self_risk.max(0.50*(1.0-d/0.065));}
             }
         }
+        for (j,path) in paths.iter().enumerate() {
+            if hit[j] {continue;}
+            // The target already moved on the firing tick.
+            let ep=path[(i+1).min(path.len()-1)];
+            if ray.p.dist(ep.p)>scale*0.65 {continue;}
+            let d=shape_dist(ep,enemy.display_scale,ray.p)/scale;
+            if d<=0.0 {values[j]=discount;hit[j]=true;}
+            else if d<0.12 {values[j]=values[j].max(0.18*discount*(1.0-d/0.12));}
+        }
+        if hit.iter().all(|&v|v) {break;}
     }
-    values.iter().zip(weights).map(|(v,w)|v*w).sum::<f64>()-self_risk
+    let score:f64=values.iter().zip(weights).map(|(v,w)|v*(0.65*w+0.35/MODE_COUNT as f64)).sum();
+    score-self_risk
 }
 
 #[derive(Clone)]
-struct Node { p:Pose, cost:f64, rank:f64, first:usize, path:Vec<Pose>, last:usize }
+struct Node { p:Pose, cost:f64, rank:f64, first:usize, path:Vec<Pose>, last:usize, hit_at:usize }
+fn known_hit(p:Pose,s:f64,scale:f64,ts:&[Threat])->bool {
+    ts.iter().any(|t|t.weight>=1.0 && p.p.dist(t.p)<0.65*scale && shape_dist(p,s,t.p)<=0.0)
+}
+fn node_cmp(a:&Node,b:&Node)->std::cmp::Ordering {
+    b.hit_at.cmp(&a.hit_at).then_with(||a.rank.total_cmp(&b.rank))
+}
 fn tactical(g:&WallGrid,n:&Nav,p:Pose,e:Pose,scale:f64,aim:Option<(f64,f64)>,live:bool,late:bool)->f64 {
     if !live {return 0.0;}
     let (way,d)=n.waypoint(p.p,e.p);
@@ -265,14 +271,14 @@ fn tactical(g:&WallGrid,n:&Nav,p:Pose,e:Pose,scale:f64,aim:Option<(f64,f64)>,liv
 }
 
 pub struct Gpt62 {
-    grid:Option<WallGrid>,
-    previous_enemy:Option<V>,
-    velocity:V,
+    scratch:Option<Game>,
+    previous_enemy:Option<Pose>,
+    modes:[f64;MODE_COUNT],
     aim:Option<(f64,f64)>,
     last_move:usize,
 }
 impl Default for Gpt62 {
-    fn default()->Self { Self{grid:None,previous_enemy:None,velocity:V::default(),aim:None,last_move:0} }
+    fn default()->Self { Self{scratch:None,previous_enemy:None,modes:[1.0/MODE_COUNT as f64;MODE_COUNT],aim:None,last_move:0} }
 }
 impl Gpt62 { pub fn new()->Self {Self::default()} }
 
@@ -281,33 +287,42 @@ impl Bot for Gpt62 {
         if o.tanks.len()!=2 || o.seat>=2 || o.scale<=0.0 {return Action::IDLE;}
         let me=&o.tanks[o.seat];let en=&o.tanks[1-o.seat];
         if !me.alive {return Action::IDLE;}
-        if self.grid.is_none() || o.tick==0 {
-            self.grid=Some(WallGrid::new(o.walls,o.wall_half_t,o.scale));
-            self.previous_enemy=None;self.velocity=V::default();self.aim=None;self.last_move=0;
+        if self.scratch.is_none() || o.tick==0 {
+            let mut local=Game::new(0x4d5043,2);
+            local.wall_grid=Arc::new(WallGrid::new(o.walls,o.wall_half_t,o.scale));
+            local.scale=o.scale;
+            local.frozen=false;
+            self.scratch=Some(local);
+            self.previous_enemy=None;self.modes=[1.0/MODE_COUNT as f64;MODE_COUNT];self.aim=None;self.last_move=0;
         }
-        let g=self.grid.as_ref().unwrap();
+        let scratch=self.scratch.as_mut().unwrap();
+        let grid=scratch.wall_grid.clone();
+        let g=grid.as_ref();
         let p=pose(me);let e=pose(en);
-        if let Some(prev)=self.previous_enemy {
-            self.velocity=self.velocity.mul(0.45).add(e.p.sub(prev).mul(0.55));
+        if en.alive {
+            if let Some(prev)=self.previous_enemy {
+                self.modes=update_modes(scratch,prev,e,en,o.scale,self.modes);
+            }
         }
-        self.previous_enemy=Some(e.p);
-        let forecast=threats(g,o,en);
+        self.previous_enemy=Some(e);
         let nav=Nav::new(g,o,e.p);
-        let paths=if en.alive {enemy_paths(g,en,self.velocity,o.scale)}else{Vec::new()};
+        let paths=if en.alive {enemy_paths(scratch,en)}else{Vec::new()};
+        let forecast=threats(g,o,en,&paths,&self.modes);
         if !en.alive {self.aim=None;}
         else if o.tick%5==0 {
             let mut best=(p.a,0.0f64);
             // Sample legal turn lattice and nearby exact direct angle.
             let direct=angle(e.p.sub(p.p));
-            for a in (0..36).map(|i|p.a+10.0*i as f64).chain(std::iter::once(direct)) {
-                let q=shot_value(g,Pose{p:p.p,a},o.scale,en,&paths,&[p;H+1],me.display_scale,SHOT_H)
+            for a in (0..36).map(|i|10.0*i as f64).chain([p.a,direct]) {
+                let q=shot_value(g,Pose{p:p.p,a},o.scale,en,&paths,&self.modes,&[p;H+1],me.display_scale,SHOT_H)
                     -0.07*delta(a,p.a).abs()/180.0;
                 if q>best.1 {best=(a,q);}
             }
             self.aim=if best.1>0.12 {Some(best)}else{None};
         }
-        let mut beam=vec![Node{p,cost:0.0,rank:0.0,first:0,path:vec![p],last:self.last_move}];
-        for depth in 0..H/BLOCK {
+        let mut beam=vec![Node{p,cost:0.0,rank:0.0,first:0,path:vec![p],last:self.last_move,hit_at:SAFE_H+1}];
+        let mut elapsed=0;
+        for (depth,&block) in BLOCKS.iter().enumerate() {
             let mut next=Vec::with_capacity(beam.len()*MOVES.len());
             for node in &beam {
                 for (idx,&mv) in MOVES.iter().enumerate() {
@@ -315,28 +330,51 @@ impl Bot for Gpt62 {
                     if depth==0 {n.first=idx;}
                     n.cost+=if idx==n.last {0.0}else{0.025};
                     n.last=idx;
-                    for k in 1..=BLOCK {
-                        let old=n.p;n.p=advance(g,n.p,me,mv);
-                        let t=depth*BLOCK+k;
+                    for k in 1..=block {
+                        let old=n.p;n.p=advance(scratch,n.p,me,mv);
+                        let t=elapsed+k;
+                        if known_hit(n.p,me.display_scale,o.scale,&forecast[t]) {n.hit_at=n.hit_at.min(t);}
                         let risk=danger(n.p,me.display_scale,o.scale,&forecast[t]);
                         n.cost+=risk*(1.0-0.025*t as f64);
                         if mv.0!=0 && n.p.p.dist(old.p)<me.backup_speed*0.15 {n.cost+=0.06;}
                         // Stage cost maintains progress rather than just terminal proximity.
-                        n.cost+=0.035*tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);
+                        if k==block {n.cost+=0.035*block as f64*tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);}
                         n.path.push(n.p);
                     }
                     n.rank=n.cost+tactical(g,&nav,n.p,e,o.scale,self.aim,en.alive,o.tick>450);
                     next.push(n);
                 }
             }
-            next.sort_by(|a,b|a.rank.total_cmp(&b.rank));
+            next.sort_by(node_cmp);
+            elapsed+=block;
             // Preserve diverse states to avoid wasting the beam on equivalent paths.
             let mut kept:Vec<Node>=Vec::with_capacity(WIDTH);
             for n in next {
-                if kept.iter().any(|k| k.p.p.dist(n.p.p)<o.scale*0.07 && delta(k.p.a,n.p.a).abs()<8.0) {continue;}
+                if kept.iter().any(|k| k.first==n.first && k.p.p.dist(n.p.p)<o.scale*0.07 && delta(k.p.a,n.p.a).abs()<8.0) {continue;}
                 kept.push(n);if kept.len()>=WIDTH {break;}
             }
             if kept.is_empty(){break;} beam=kept;
+        }
+        // Terminal viability screen: require a feasible constant-control
+        // escape continuation, rather than ending the horizon next to a
+        // projectile that will arrive just outside it.
+        if forecast[H+1..].iter().any(|ts| ts.iter().any(|t| t.weight>=1.0)) {
+            for node in &mut beam {
+                let mut best:Option<Node>=None;
+                for &mv in &MOVES {
+                    let mut n=node.clone();
+                    for t in H+1..=SAFE_H {
+                        n.p=advance(scratch,n.p,me,mv);
+                        if known_hit(n.p,me.display_scale,o.scale,&forecast[t]) {n.hit_at=n.hit_at.min(t);}
+                        n.cost+=0.35*danger(n.p,me.display_scale,o.scale,&forecast[t]);
+                        n.path.push(n.p);
+                    }
+                    n.rank=node.rank+(n.cost-node.cost);
+                    if best.as_ref().map_or(true,|b|node_cmp(&n,b).is_lt()){best=Some(n);}
+                }
+                if let Some(n)=best {*node=n;}
+            }
+            beam.sort_by(node_cmp);
         }
         let mut selected=0usize; let mut fire=false;
         let mut objective=beam[0].rank;
@@ -345,9 +383,9 @@ impl Bot for Gpt62 {
             for (i,n) in beam.iter().enumerate() {
                 // A shot may justify a slightly different safe control path.
                 // Never trade a large predicted collision cost for a shot.
-                if n.rank>beam[0].rank+2.0 {continue;}
+                if n.hit_at<beam[0].hit_at || n.rank>beam[0].rank+2.0 {continue;}
                 let q=n.path[1];
-                let value=shot_value(g,q,o.scale,en,&paths,&n.path,me.display_scale,SHOT_H);
+                let value=shot_value(g,q,o.scale,en,&paths,&self.modes,&n.path,me.display_scale,SHOT_H);
                 if value>threshold {
                     let adjusted=n.rank-2.0*(value-threshold);
                     if adjusted<objective {objective=adjusted;selected=i;fire=true;}
@@ -379,5 +417,21 @@ mod tests {
         let r=Ray::shot(Pose{p:V::default(),a:90.0},50.0);
         assert!((r.v.norm()*7.0-4.5).abs()<1e-9);
         assert!((r.p.x-50.0*4.5/16.0).abs()<1e-9);
+    }
+    #[test] fn risk_order_is_lexicographic() {
+        let node=|hit_at,rank|Node{p:Pose::default(),cost:0.0,rank,first:0,path:vec![],last:0,hit_at};
+        assert_eq!(node_cmp(&node(SAFE_H+1,100.0),&node(3,0.0)),std::cmp::Ordering::Less);
+        assert_eq!(node_cmp(&node(8,100.0),&node(3,0.0)),std::cmp::Ordering::Less);
+        assert_eq!(BLOCKS.iter().sum::<usize>(),H);
+    }
+    #[test] fn mode_filter_recovers_forward_motion() {
+        let mut g=Game::new(17,2);
+        g.wall_grid=Arc::new(WallGrid::new(&[],0.0,50.0));g.scale=50.0;g.frozen=false;
+        let t=TankView{x:100.0,y:100.0,rotation:0.0,alive:true,forward_speed:4.0,backup_speed:2.5,turn_speed:10.0,display_scale:0.275,bullets_fired:0,trigger_released:true};
+        let p=pose(&t);let q=advance(&mut g,p,&t,(1,0));
+        let w=update_modes(&mut g,p,q,&t,50.0,[1.0/MODE_COUNT as f64;MODE_COUNT]);
+        assert!((q.p.y-96.0).abs()<1e-8);
+        assert!(w[1]>w[0] && w[1]>w[6]);
+        assert!((w.iter().sum::<f64>()-1.0).abs()<1e-10);
     }
 }
