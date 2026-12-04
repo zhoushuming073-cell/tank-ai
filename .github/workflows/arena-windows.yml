@@ -29,11 +29,15 @@ jobs:
           if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6b235eb4edc0d77f399b8d3bc2eb08ce7d3b3b93') {
             throw "GPT-6.2 source differs from the pinned v3 submission"
           }
+          if ((git hash-object arena/contestants/gemini/bot.rs) -ne '3e177f5fbedf34bba7fbc627b2f87b99237d5b66') {
+            throw "Gemini Aegis-Oracle source differs from the pinned bot/gemini submission"
+          }
           rustup default stable-x86_64-pc-windows-msvc
           cargo test --release --locked
           cargo test --release --locked --manifest-path arena/Cargo.toml
           cargo build --release --locked --manifest-path arena/Cargo.toml --bins
           python arena/scripts/make_release.py --bin-dir arena/target/release
+          python arena/scripts/package_plugin.py --exe arena/target/release/gemini-v1.exe --manifest arena/contestants/gemini/manifest.json --readme arena/contestants/gemini/README.md --assets-root arena/contestants/gemini --out arena/dist/Gemini-Aegis-Oracle-v1-plugin.zip
       - name: Test the distributed Windows archives
         id: validate-packages
         shell: pwsh
@@ -55,6 +59,14 @@ jobs:
           Get-ChildItem $melee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
           if ($p.ExitCode -ne 0) { throw "Ten-tank smoke failed with exit code $($p.ExitCode)" }
           Copy-Item (Join-Path $melee "free-for-all.json") arena/dist/free-for-all.json
+          $geminiZip = (Resolve-Path arena/dist/Gemini-Aegis-Oracle-v1-plugin.zip).Path
+          $geminiData = Join-Path $root "gemini-data"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$geminiZip`" `"$geminiData`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-ChildItem $geminiData -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
+            throw "Gemini Aegis-Oracle 1v1 smoke failed with exit code $($p.ExitCode)"
+          }
+          Get-ChildItem "$geminiData/matches" -Recurse -Filter result.json | Get-Content | Write-Host
       - name: Open the desktop and start a live match
         shell: pwsh
         run: |

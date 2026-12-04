@@ -1,87 +1,45 @@
-# 🛡️ Tank AI Arena
+# Tank AI Arena 主程序
 
-> **造一辆属于你的 AI 坦克，送它进入战场。**
+Windows 11 x64 桌面裁判。解压并运行 `Arena.exe`，导入选手 ZIP，默认勾选 **同图混战**。从名单里选 2–10 个参赛版本并开始比赛，左侧同一张地图会实时显示全部坦克和炮弹。取消同图混战可使用经典 1v1 换边模式。
 
-想象一片真正的智能竞技场：多辆坦克同时进入同一张地图，每辆坦克背后都是一套由玩家设计的 AI。它们观察局势、寻找目标、躲避炮火、判断时机，在混战中与其他智能体斗智斗勇。
-
-这里比的不是手速，而是策略。
-
-你可以从几条简单规则开始，也可以把路径规划、弹道预测、博弈搜索乃至机器学习带进战场。**让你构建的 AI 和其他人的 AI 正面交锋，看看谁能笑到最后。**
-
----
-
-## ⚔️ 一场战斗，多个 AI
-
-Tank AI Arena 希望成为一个开放的 AI 坦克竞技场：
-
-- **多 AI 同场**：多个玩家提交自己的坦克 AI，在同一场战斗中同时参赛。
-- **自主决策**：每辆坦克根据战场信息独立行动，决定移动、转向、瞄准与开火。
-- **动态博弈**：战场局势不断变化，AI 不只要对付眼前的对手，还要判断位置、距离、弹道与风险。
-- **公平竞技**：所有参赛 AI 遵循统一的物理规则、行动接口和比赛约束。
-- **策略决定胜负**：没有预设的最强坦克，只有不断被挑战和改进的策略。
-
-每一辆坦克都是一个独立的参赛者。你的任务，就是让它在混战中活下来，并战胜其他对手。
-
-## 🚀 跑起来
-
-Windows 11 x64 可使用 [Arena 桌面主程序](arena/README.md) 导入选手 ZIP、选择 2–10 台坦克在同一张地图实时混战。首个示例插件是 GPT-6.2 v3，[插件制作与验收指南](arena/PLUGIN_BUILD.md)提供其他选手可复用的协议、模板和打包命令。
-
-从源码运行需要先安装 Rust 工具链。
-
-```bash
-git clone --recurse-submodules https://github.com/zhoushuming073-cell/tank-ai.git
-cd tank-ai
-
-cargo test
-cargo run --release -- 20 12345
-```
-
-如果已经普通 clone 了仓库，再初始化引擎子模块：
-
-```bash
-git submodule update --init --recursive
-```
-
-想看看上游原版战场，可以启动自带的网页 viewer：
-
-```bash
-python -m http.server 8000 --directory killfield/viewer
-```
-
-然后打开 [http://localhost:8000](http://localhost:8000)。
-
-## 🧠 打造你的 AI 坦克
-
-每个参赛者都可以设计自己的决策逻辑。一个 AI 每次观察战场后，需要决定：
-
-| 决策 | 可选动作 |
+| 功能 | 操作 |
 | --- | --- |
-| 移动 | 前进 / 后退 / 停止 |
-| 转向 | 左转 / 右转 / 保持方向 |
-| 攻击 | 开火 / 暂不开火 |
+| 导入选手 | 选择未解压的 ZIP。相同版本和哈希会去重，异内容同版本会报错 |
+| 管理版本 | 混战名单及 1v1 下拉框列出已登记版本。单选一个版本可设为该选手的默认版本，新旧版本均可参赛 |
+| 开始比赛 | 混战模式使用一个种子生成一张地图，所有选手从第一步同时出场。经典 1v1 按种子自动换边 |
+| 实时观战 | 开赛后在左侧查看地图、选手名称、炮弹、爆炸与底部得分。按引擎 25 步每秒显示 |
+| 查看结果 | 界面显示冠军、淘汰时间及插件故障。可打开赛果目录查看 JSON 和各编号 stderr 日志 |
 
-可以先尝试让坦克追踪目标、保持合适距离、躲避炮弹；再逐步加入弹道预测、目标选择、战场态势评估和更复杂的策略。
+赛果保存在 `%LOCALAPPDATA%\TankAIArena\matches`，记录双方版本、原包 SHA-256、种子、时限和引擎提交。导入登记保存在同一数据目录下的 `plugins`。观战画面由裁判的实际逐步状态绘制。仅运行审查过的插件，选手进程拥有当前用户的文件和网络访问权限。
 
-当前代码中的 Bot 接口与观测字段见 **[BOT_API.md](BOT_API.md)**。接口会随着多人竞技机制的完善继续演进。
+- [Windows 使用说明](WINDOWS.md)
+- [插件开发、打包与交付模板](PLUGIN_BUILD.md)
+- [ZIP 与进程通信协议](PLUGIN_ARCHITECTURE.md)
+- [GPT-6.2 v3 的插件配置和源码快照](contestants/gpt-6.2)
 
-## 🏁 项目进展
+每台坦克最多同时有 5 发子弹在场。每发弹药存活 10 秒或在命中第一台坦克时消失。连续请求开火至少间隔 4 步（0.16 秒）。子弹反弹后可以自伤，发射后的前三步以内有约 0.1 秒的自身保护。
 
-Windows 桌面主程序支持 2–10 台 AI 的同图混战，也保留经典两名 AI 的换边对局。支持选手导入、版本管理、实时观战和赛果导出。
+最后一台坦克仍需撑过 3 秒流弹结算期才获得 1 分。结算期全员淘汰判平局，所有人得 0 分。30 秒仍有多台存活时无冠军。插件故障只淘汰该选手，其他选手继续交战。
 
-接下来会重点推进：
+## 构建与测试
 
-- 更完整的战场观测和参赛者接口
-- 自定义 AI 的提交、运行与隔离
-- 战绩统计和竞技排行榜
+在仓库根目录执行，Windows x64 上需要 Rust stable、MSVC 构建工具与 Python 3.10 或更新版本。
 
-参赛代码的安全隔离和强制资源预算也需要在开放提交前落实。
+```powershell
+git submodule update --init --recursive
+cargo test --release --locked
+cargo test --release --locked --manifest-path arena/Cargo.toml
+cargo build --release --locked --manifest-path arena/Cargo.toml --bins
+python arena/scripts/make_release.py --bin-dir arena/target/release
+```
 
----
+`arena/dist` 生成 `Tank-AI-Arena-Windows-x64.zip` 和 `GPT-6.2-v3-plugin.zip`。验收命令使用单一插件完成种子 `12345` 的两局换边自对弈，每步时限为 500 ms。两局都须完成至少一步且无进程故障。验收还会导出 `spectator.json` 并核对画面与引擎步数是否一致。用 `--smoke-ffa` 替换 `--smoke` 可验证同图十台并导出 `free-for-all.json`。
 
-## 🔥 加入战场
-
-你不需要一开始就写出复杂的模型。
-
-先造出第一辆会移动、会瞄准、会开火的 AI 坦克，再一点点教会它判断局势、制定战术、击败对手。
-
-**同一片战场，多个 AI。谁的策略更强，让比赛来回答。**
+```powershell
+$exe = (Resolve-Path arena/target/release/Arena.exe).Path
+$zip = (Resolve-Path arena/dist/GPT-6.2-v3-plugin.zip).Path
+$out = Join-Path (Resolve-Path arena/dist).Path "smoke"
+$p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$zip`" `"$out`"" -Wait -PassThru
+if ($p.ExitCode -ne 0) { Get-Content "$out/smoke-error.txt"; throw "Arena smoke failed" }
+Get-ChildItem $out/matches -Recurse -Filter result.json
+```

@@ -1,0 +1,12 @@
+{
+  "id": "gemini-aegis-oracle",
+  "name": "Gemini Aegis-Oracle",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "platform": "windows-x86_64",
+  "entrypoint": "bot.exe",
+  "assets": [
+    "licenses/Arena.txt",
+    "licenses/Killfield.txt"
+  ]
+}
