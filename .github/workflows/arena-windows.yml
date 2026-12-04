@@ -32,10 +32,12 @@ jobs:
           if ((git hash-object arena/contestants/kimi/bot.rs) -ne 'a830a5bc021615ecae376a6a871872065f54a71c') {
             throw "Kimi source differs from the pinned bot/kimi submission"
           }
+          if ((git hash-object src/bots/kimi.rs) -ne 'a830a5bc021615ecae376a6a871872065f54a71c') {
+            throw "Kimi root test source differs from the pinned bot/kimi submission"
+          }
           rustup default stable-x86_64-pc-windows-msvc
           cargo test --release --locked
           cargo test --release --locked --manifest-path arena/Cargo.toml
-          cargo test --release --locked --manifest-path arena/Cargo.toml --bin kimi-v1
           cargo build --release --locked --manifest-path arena/Cargo.toml --bins
           python arena/scripts/make_release.py --bin-dir arena/target/release
           python arena/scripts/package_plugin.py --exe arena/target/release/kimi-v1.exe --manifest arena/contestants/kimi/manifest.json --readme arena/contestants/kimi/README.md --assets-root arena/contestants/kimi --out arena/dist/Kimi-v1-plugin.zip

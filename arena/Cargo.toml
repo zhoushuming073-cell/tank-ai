@@ -39,3 +39,4 @@ path = "src/bin/gpt62.rs"
 [[bin]]
 name = "kimi-v1"
 path = "src/bin/kimi.rs"
+test = false
