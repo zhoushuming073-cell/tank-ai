@@ -24,7 +24,7 @@ Tank AI Arena 希望成为一个开放的 AI 坦克竞技场：
 
 ## 🚀 跑起来
 
-Windows 11 x64 可使用 [Arena 桌面主程序](arena/README.md) 导入选手 ZIP、选择版本并开始换边对局。首个示例插件是 GPT-6.2 v3，[插件制作与验收指南](arena/PLUGIN_BUILD.md)提供其他选手可复用的协议、模板和打包命令。
+Windows 11 x64 可使用 [Arena 桌面主程序](arena/README.md) 导入选手 ZIP、选择版本并实时观看换边对局。首个示例插件是 GPT-6.2 v3，[插件制作与验收指南](arena/PLUGIN_BUILD.md)提供其他选手可复用的协议、模板和打包命令。
 
 从源码运行需要先安装 Rust 工具链。
 
@@ -66,7 +66,7 @@ python -m http.server 8000 --directory killfield/viewer
 
 ## 🏁 项目进展
 
-当前版本支持两名 AI 的种子换边对局，Windows 桌面主程序提供选手导入、版本管理和赛果导出。**多 AI 同场混战是项目的下一阶段。**
+当前版本支持两名 AI 的种子换边对局，Windows 桌面主程序提供选手导入、版本管理、实时观战和赛果导出。**多 AI 同场混战是项目的下一阶段。**
 
 接下来会重点推进：
 

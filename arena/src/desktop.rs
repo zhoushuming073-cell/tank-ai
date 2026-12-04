@@ -3,7 +3,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -12,8 +14,12 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::battlefield;
 use tank_ai_arena::package::{Catalog, Import, Plugin, Store};
+use tank_ai_arena::protocol::TICK_HZ;
 use tank_ai_arena::series::{self, SeriesResult, Settings, DEFAULT_BUDGET_MS};
+
+use tank_ai_arena::spectator::Frame;
 
 const IMPORT: usize = 101;
 const START: usize = 102;
@@ -39,6 +45,9 @@ struct Ui {
     budget: HWND,
     status: HWND,
     details: HWND,
+    field: HWND,
+    watch_status: HWND,
+    latest_frame: Arc<Mutex<Option<Frame>>>,
     results: HWND,
     import: HWND,
     start: HWND,
@@ -71,11 +80,11 @@ pub fn run() -> Result<()> {
             0,
             class.as_ptr(),
             wide("Tank AI Arena").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            790,
-            615,
+            1100,
+            680,
             null_mut(),
             null_mut(),
             instance,
@@ -120,7 +129,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             WM_CREATE => match Ui::new(window) {
                 Ok(ui) => {
                     SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(ui)) as isize);
-                    SetTimer(window, TIMER, 80, None);
+                    SetTimer(window, TIMER, 16, None);
                     return 0;
                 }
                 Err(error) => {
@@ -196,7 +205,7 @@ impl Ui {
                 "",
                 CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
                 id,
-                [x, 72, 344, 300],
+                [x, if id == SEAT_A { 105 } else { 162 }, 298, 300],
             )
         };
         let edit = |value, bounds| {
@@ -225,28 +234,33 @@ impl Ui {
             )
         };
 
-        label("选手 A", [26, 48, 120, 20]);
-        label("选手 B", [404, 48, 120, 20]);
-        label("起始种子", [26, 242, 120, 20]);
-        label("种子数量", [170, 242, 120, 20]);
-        label("每步时限（ms）", [314, 242, 144, 20]);
-        label("对局结果", [26, 346, 120, 20]);
+        label("对局观战", [20, 17, 160, 24]);
+        label("蓝色 A    橙色 B    亮芯炮弹已反弹", [469, 17, 277, 24]);
+        label("选手 A", [756, 82, 120, 20]);
+        label("选手 B", [756, 139, 120, 20]);
+        label("起始种子", [756, 201, 84, 20]);
+        label("种子数量", [856, 201, 84, 20]);
+        label("每步时限 ms", [956, 201, 98, 20]);
+        label("对局结果", [756, 360, 120, 20]);
 
         let mut ui = Self {
             data,
             store,
             catalog: Catalog::default(),
-            seats: [combo(SEAT_A, 26), combo(SEAT_B, 404)],
-            seed: edit("12345", [26, 267, 120, 25]),
-            count: edit("1", [170, 267, 120, 25]),
-            budget: edit(&DEFAULT_BUDGET_MS.to_string(), [314, 267, 120, 25]),
-            status: label("", [26, 307, 722, 31]),
-            details: output([26, 110, 722, 111]),
-            results: output([26, 373, 722, 144]),
-            import: button("导入选手 ZIP…", IMPORT, [26, 12, 147, 27]),
-            default_a: button("将 A 设为默认版本", DEFAULT_A, [187, 12, 159, 27]),
-            start: button("开始比赛", START, [603, 261, 145, 34]),
-            open: button("打开赛果文件夹", OPEN, [591, 527, 157, 28]),
+            seats: [combo(SEAT_A, 756), combo(SEAT_B, 756)],
+            seed: edit("12345", [756, 224, 92, 25]),
+            count: edit("1", [856, 224, 92, 25]),
+            budget: edit(&DEFAULT_BUDGET_MS.to_string(), [956, 224, 98, 25]),
+            status: label("", [756, 301, 298, 46]),
+            details: output([20, 562, 712, 56]),
+            field: battlefield::create(window, [20, 52, 712, 460])?,
+            watch_status: label("等待开赛", [20, 525, 712, 26]),
+            latest_frame: Arc::default(),
+            results: output([756, 383, 298, 191]),
+            import: button("导入选手 ZIP…", IMPORT, [756, 20, 136, 30]),
+            default_a: button("将 A 设为默认版本", DEFAULT_A, [902, 20, 152, 30]),
+            start: button("开始比赛", START, [756, 260, 298, 33]),
+            open: button("打开赛果文件夹", OPEN, [756, 586, 298, 31]),
             busy: false,
             report: None,
             messages,
@@ -263,6 +277,7 @@ impl Ui {
                 ui.budget,
                 ui.status,
                 ui.details,
+                ui.watch_status,
                 ui.results,
                 ui.default_a,
                 ui.open,
@@ -347,20 +362,47 @@ impl Ui {
             "每步时限应为 10 到 10000 ms"
         );
         let (store, data, sender) = (self.store.clone(), self.data.clone(), self.sender.clone());
+        let latest = Arc::clone(&self.latest_frame);
         self.report = None;
         self.set_busy(true);
         set_text(self.results, "");
+        set_text(self.watch_status, "等待第一局开始…");
+        battlefield::show(self.field, None);
         self.set_status("正在复核选手 ZIP 并启动比赛…");
         thread::spawn(move || {
-            let result = series::run(&store, &data, settings, a, b, |done, total| {
+            let interval = Duration::from_secs_f64(1.0 / TICK_HZ as f64);
+            let mut shown_at = Instant::now();
+            let mut show_frame = |game, swapped, obs: &tank_ai::Observation<'_>| {
+                if obs.tick != 0 {
+                    thread::sleep(interval.saturating_sub(shown_at.elapsed()));
+                }
+                let frame = Frame::capture(game, swapped, obs);
+                if let Ok(mut latest) = latest.lock() {
+                    *latest = Some(frame);
+                }
+                shown_at = Instant::now();
+            };
+            let result = series::run_observed(&store, &data, settings, a, b, |done, total| {
                 let _ = sender.send(Event::Progress(done, total));
-            });
+                if done < total {
+                    thread::sleep(Duration::from_millis(750));
+                }
+            }, Some(&mut show_frame));
             let _ = sender.send(Event::Finished(result));
         });
         Ok(())
     }
 
     fn poll(&mut self) {
+        let frame = self.latest_frame.lock().ok().and_then(|mut latest| latest.take());
+        if let Some(frame) = frame {
+            let seats = if frame.swapped { "座位 B / A" } else { "座位 A / B" };
+            set_text(self.watch_status, &format!(
+                "第 {} 局    {:.2} 秒    {}    在场炮弹 {}",
+                frame.game, frame.tick as f64 / TICK_HZ as f64, seats, frame.bullets.len(),
+            ));
+            battlefield::show(self.field, Some(frame));
+        }
         while let Ok(event) = self.messages.try_recv() {
             match event {
                 Event::Imported(result) => {
@@ -512,7 +554,7 @@ impl Ui {
                 })
                 .unwrap_or_else(|| "待选择".to_owned())
         };
-        let mut text = format!("A　{}\r\n\r\nB　{}", info(0), info(1));
+        let mut text = format!("A　{}\r\nB　{}", info(0), info(1));
         for warning in &self.catalog.warnings {
             text.push_str(&format!("\r\n登记异常 · {warning}"));
         }

@@ -1,6 +1,7 @@
 pub mod package;
 pub mod protocol;
 pub mod series;
+pub mod spectator;
 mod worker;
 
 pub const ARENA_VERSION: &str = env!("CARGO_PKG_VERSION");

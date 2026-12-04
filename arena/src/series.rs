@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
-use tank_ai::{play_with, Action, ResultKind};
+use tank_ai::{play_with_observer, Action, Observation, ResultKind};
 
 use crate::package::{Plugin, Store};
 use crate::protocol::{Reply, Request, TICK_HZ, VERSION};
@@ -14,6 +14,8 @@ use crate::{ARENA_VERSION, ENGINE_COMMIT};
 
 const HANDSHAKE_MS: u64 = 5000;
 const MAX_SEEDS: u32 = 100;
+
+pub type Spectator<'a> = dyn FnMut(u32, bool, &Observation<'_>) + 'a;
 pub const DEFAULT_BUDGET_MS: u64 = 100;
 
 #[derive(Clone, Copy, Serialize)]
@@ -73,7 +75,19 @@ pub fn run(
     settings: Settings,
     a: Plugin,
     b: Plugin,
+    progress: impl FnMut(u32, u32),
+) -> Result<SeriesResult> {
+    run_observed(store, data, settings, a, b, progress, None)
+}
+
+pub fn run_observed(
+    store: &Store,
+    data: &Path,
+    settings: Settings,
+    a: Plugin,
+    b: Plugin,
     mut progress: impl FnMut(u32, u32),
+    mut spectator: Option<&mut Spectator<'_>>,
 ) -> Result<SeriesResult> {
     ensure!(
         (1..=MAX_SEEDS).contains(&settings.seed_count),
@@ -115,16 +129,21 @@ pub fn run(
             } else {
                 [&report.a, &report.b]
             };
+            let number = report.games.len() + 1;
+            let mut observe = spectator.as_deref_mut().map(|spectator| {
+                move |obs: &Observation<'_>| spectator(number as u32, swapped, obs)
+            });
             let result = game(
                 store,
                 directory.path(),
                 settings.start_seed.wrapping_add(offset),
                 swapped,
                 seats,
-                report.games.len() + 1,
+                number,
                 settings.decision_ms,
+                observe.as_mut().map(|observe| observe as &mut dyn FnMut(&Observation<'_>)),
             )
-            .with_context(|| format!("prepare match {}", report.games.len() + 1))?;
+            .with_context(|| format!("prepare match {number}"))?;
             match (result.outcome, swapped) {
                 (Outcome::Seat0, false) | (Outcome::Seat1, true) => report.score.a_wins += 1,
                 (Outcome::Seat1, false) | (Outcome::Seat0, true) => report.score.b_wins += 1,
@@ -152,6 +171,7 @@ fn game(
     seats: [&Plugin; 2],
     number: usize,
     decision_ms: u64,
+    observe: Option<&mut dyn FnMut(&Observation<'_>)>,
 ) -> Result<GameResult> {
     let working = [
         store.prepare(seats[0], directory)?,
@@ -199,7 +219,7 @@ fn game(
     let mut applied_ticks = 0;
     let mut normal = None;
     if faults.iter().all(Option::is_none) {
-        normal = play_with(seed, |observations, alive| {
+        normal = play_with_observer(seed, |observations, alive| {
             let tick = observations[0].tick;
             let deadline = Instant::now() + Duration::from_millis(decision_ms);
             for seat in 0..2 {
@@ -248,7 +268,7 @@ fn game(
             }
             applied_ticks += 1;
             Ok(actions)
-        })
+        }, observe)
         .ok();
     }
 

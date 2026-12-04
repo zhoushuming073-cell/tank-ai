@@ -48,8 +48,14 @@ jobs:
             throw "Arena smoke failed with exit code $($p.ExitCode)"
           }
           Get-ChildItem "$data/matches" -Recurse -Filter result.json | Get-Content | Write-Host
+          Copy-Item (Join-Path $data "spectator.json") arena/dist/spectator.json
       - uses: actions/upload-artifact@v4
         with:
           name: Tank-AI-Arena-Windows-x64
           path: arena/dist/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Arena-spectator-capture
+          path: arena/dist/spectator.json
           if-no-files-found: error

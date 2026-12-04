@@ -49,16 +49,49 @@ pub fn play(seed:u32, a:&mut dyn Bot, b:&mut dyn Bot) -> ResultKind {
     }).unwrap()
 }
 
+fn observation<'a>(
+    game: &'a Game,
+    tick: u32,
+    seat: usize,
+    tanks: &'a [TankView],
+    bullets: &'a [BulletView],
+) -> Observation<'a> {
+    Observation {
+        tick,
+        seat,
+        map_width: game.maze.w,
+        map_height: game.maze.h,
+        scale: game.scale,
+        wall_half_t: game.wall_half_t,
+        walls: game.walls.as_slice(),
+        tanks,
+        bullets,
+        max_bullets: game.settings_max_bullets,
+    }
+}
+
 /// Collect both actions from the same public snapshot before advancing the engine.
 pub fn play_with<E>(
     seed: u32,
+    decide: impl FnMut([Observation<'_>; 2], [bool; 2]) -> Result<[Action; 2], E>,
+) -> Result<ResultKind, E> {
+    play_with_observer(seed, decide, None)
+}
+
+/// Publish the initial state, each subsequent tick and the final settled frame.
+pub fn play_with_observer<E>(
+    seed: u32,
     mut decide: impl FnMut([Observation<'_>; 2], [bool; 2]) -> Result<[Action; 2], E>,
+    mut observe: Option<&mut dyn FnMut(&Observation<'_>)>,
 ) -> Result<ResultKind, E> {
     let mut g=duel_game(seed,Opponent::Frozen);
     let mut s=DuelState::new(seed,Opponent::Frozen,&g);
     loop {
         let (tanks,bullets)=snapshot(&g);
-        let obs=|seat| Observation{tick:s.frames,seat,map_width:g.maze.w,map_height:g.maze.h,scale:g.scale,wall_half_t:g.wall_half_t,walls:g.walls.as_slice(),tanks:&tanks,bullets:&bullets,max_bullets:g.settings_max_bullets};
+        let obs = |seat| observation(&g, s.frames, seat, &tanks, &bullets);
+        if let Some(observe) = observe.as_deref_mut() {
+            observe(&obs(0));
+        }
         let alive = [tanks[0].alive, tanks[1].alive];
         let [aa, bb] = decide([obs(0), obs(1)], alive)?;
         let aa = if alive[0] { aa } else { Action::IDLE };
@@ -67,12 +100,17 @@ pub fn play_with<E>(
         s.record_action(aa.0);
         s.before_step_with(&mut g,Some(bb.0));
         let events=g.step();
-        match duel_settle(&g,&mut s,&events).outcome {
-            Outcome::Running=>{},
-            Outcome::Win=>return Ok(ResultKind::Seat0),
-            Outcome::Loss=>return Ok(ResultKind::Seat1),
-            Outcome::DoubleDeath|Outcome::Draw=>return Ok(ResultKind::Draw),
+        let result = match duel_settle(&g, &mut s, &events).outcome {
+            Outcome::Running => continue,
+            Outcome::Win => ResultKind::Seat0,
+            Outcome::Loss => ResultKind::Seat1,
+            Outcome::DoubleDeath | Outcome::Draw => ResultKind::Draw,
+        };
+        if let Some(observe) = observe.as_deref_mut() {
+            let (tanks, bullets) = snapshot(&g);
+            observe(&observation(&g, s.frames, 0, &tanks, &bullets));
         }
+        return Ok(result);
     }
 }
 #[derive(Default,Debug,PartialEq,Eq)]
