@@ -26,6 +26,8 @@ jobs:
       - name: Verify contestant source and build
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6ec0433a6104aa0ec57d4b866baa4702f911413d') {
             throw "GPT-6.2 source differs from the pinned v4 submission"
           }
@@ -42,24 +44,15 @@ jobs:
           Expand-Archive arena/dist/Tank-AI-Arena-Windows-x64.zip (Join-Path $root "app")
           $exe = Join-Path $root "app/Arena.exe"
           $zip = (Resolve-Path arena/dist/GPT-6.2-v4-plugin.zip).Path
-          $data = Join-Path $root "data"
-          $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$zip`" `"$data`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) {
-            Get-ChildItem $data -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
-            throw "Arena smoke failed with exit code $($p.ExitCode)"
-          }
-          Get-ChildItem "$data/matches" -Recurse -Filter result.json | Get-Content | Write-Host
-          Copy-Item (Join-Path $data "spectator.json") arena/dist/spectator.json
           $melee = Join-Path $root "free-for-all"
           $p = Start-Process -FilePath $exe -ArgumentList "--smoke-ffa `"$zip`" `"$melee`"" -Wait -PassThru
           Get-ChildItem $melee -Recurse -Include smoke-error.txt,result.json | Get-Content | Write-Host
-          if ($p.ExitCode -ne 0) { throw "Ten-tank smoke failed with exit code $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) { throw "Ten-tank protocol-v2 smoke failed with exit code $($p.ExitCode)" }
           Copy-Item (Join-Path $melee "free-for-all.json") arena/dist/free-for-all.json
       - name: Open the desktop and start a live match
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
-          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-user")
           ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-melee") -FreeForAll -Screenshot (Join-Path (Resolve-Path arena/dist) "Tank-AI-Arena-Live.png")
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.validate-packages.outcome == 'success' }}

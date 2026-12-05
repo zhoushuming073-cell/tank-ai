@@ -9,7 +9,7 @@ use tempfile::tempdir;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
-const PLUGIN_EXE: &str = env!("CARGO_BIN_EXE_gpt62-v3");
+const PLUGIN_EXE: &str = env!("CARGO_BIN_EXE_test_v1_fixture");
 
 fn zip(path: &Path, manifest: &Manifest, bot: &[u8], extra: &[(&str, &[u8])]) -> Result<()> {
     let mut writer = ZipWriter::new(File::create(path)?);

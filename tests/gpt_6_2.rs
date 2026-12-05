@@ -1,7 +1,7 @@
 //! Standalone entry tests without editing the organizer's bot registry.
 #[path = "../src/bots/gpt_6_2.rs"]
 mod entry;
-use tank_ai::{Action, Bot, Observation, melee, Physics, Rules, MatchUpdate};
+use tank_ai::{Action, Bot, Observation, TankView, melee, Physics, Rules, MatchUpdate};
 use tank_ai::{bots::Idle, tournament};
 
 #[test]
