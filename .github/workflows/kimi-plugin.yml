@@ -1,0 +1,64 @@
+name: Kimi v2 Windows x64 Plugin
+
+on:
+  push:
+    branches: ['arena/kimi-v2-plugin']
+    paths:
+      - 'arena/contestants/kimi-v2/**'
+      - 'arena/src/bin/kimi_v2.rs'
+      - 'arena/Cargo.toml'
+      - '.github/workflows/kimi-plugin.yml'
+      - 'src/**'
+      - 'killfield'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify Kimi v2 source and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git hash-object arena/contestants/kimi-v2/bot.rs) -ne 'a9ae44c5aa16cb60c08e7a25634398e6939822ee') {
+            throw "Kimi source differs from the pinned bot/kimi v2 submission"
+          }
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo test --release --locked
+          cargo test --release --locked --manifest-path arena/Cargo.toml
+          cargo build --release --locked --manifest-path arena/Cargo.toml --bin Arena --bin kimi-v2
+          python arena/scripts/package_plugin.py --exe arena/target/release/kimi-v2.exe --manifest arena/contestants/kimi-v2/manifest.json --readme arena/contestants/kimi-v2/README.md --assets-root arena/contestants/kimi-v2 --out arena/dist/Kimi-v2-plugin.zip
+
+      - name: Test the ten-tank protocol-v2 plugin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $data = Join-Path $env:RUNNER_TEMP "Kimi v2 Arena Smoke"
+          $zip = (Resolve-Path arena/dist/Kimi-v2-plugin.zip).Path
+          $exe = (Resolve-Path arena/target/release/Arena.exe).Path
+          & $exe --smoke-ffa $zip $data
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem $data -Recurse -Include smoke-error.txt,result.json,free-for-all.json | Get-Content | Write-Host
+            throw "Kimi ten-tank smoke failed with exit code $LASTEXITCODE"
+          }
+          if (!(Test-Path (Join-Path $data "free-for-all.json"))) {
+            throw "Kimi ten-tank smoke produced no spectator frames"
+          }
+          Write-Host "Kimi v2 protocol-v2 ten-tank smoke passed."
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kimi-v2-plugin
+          path: arena/dist/Kimi-v2-plugin.zip
+          if-no-files-found: error

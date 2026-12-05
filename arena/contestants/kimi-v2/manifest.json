@@ -1,0 +1,12 @@
+{
+  "id": "kimi",
+  "name": "Kimi",
+  "version": "2.0.0",
+  "protocol_version": 2,
+  "platform": "windows-x86_64",
+  "entrypoint": "bot.exe",
+  "assets": [
+    "licenses/Killfield.txt",
+    "licenses/Arena.txt"
+  ]
+}
