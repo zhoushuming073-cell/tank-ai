@@ -2,7 +2,7 @@ name: Arena Windows x64
 
 on:
   push:
-    branches: [main, 'arena/**']
+    branches: [main, 'arena/**', 'bot/gpt-6.2']
     paths:
       - 'arena/**'
       - 'src/**'
@@ -26,8 +26,8 @@ jobs:
       - name: Verify contestant source and build
         shell: pwsh
         run: |
-          if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6b235eb4edc0d77f399b8d3bc2eb08ce7d3b3b93') {
-            throw "GPT-6.2 source differs from the pinned v3 submission"
+          if ((git hash-object arena/contestants/gpt-6.2/bot.rs) -ne '6ec0433a6104aa0ec57d4b866baa4702f911413d') {
+            throw "GPT-6.2 source differs from the pinned v4 submission"
           }
           rustup default stable-x86_64-pc-windows-msvc
           cargo test --release --locked
@@ -41,7 +41,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
           Expand-Archive arena/dist/Tank-AI-Arena-Windows-x64.zip (Join-Path $root "app")
           $exe = Join-Path $root "app/Arena.exe"
-          $zip = (Resolve-Path arena/dist/GPT-6.2-v3-plugin.zip).Path
+          $zip = (Resolve-Path arena/dist/GPT-6.2-v4-plugin.zip).Path
           $data = Join-Path $root "data"
           $p = Start-Process -FilePath $exe -ArgumentList "--smoke `"$zip`" `"$data`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) {

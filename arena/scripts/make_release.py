@@ -1,4 +1,4 @@
-"""Create the two independent Windows distribution archives."""
+"""Create the Windows desktop archive and GPT-6.2 v4 plugin ZIP."""
 import argparse
 from pathlib import Path
 
@@ -15,8 +15,8 @@ def main():
     host = args.bin_dir / "Arena.exe"
     require_x64_exe(host)
     contestant = ARENA / "contestants" / "gpt-6.2"
-    package(args.bin_dir / "gpt62-v3.exe", contestant / "manifest.json",
-            contestant / "README.md", contestant, args.out / "GPT-6.2-v3-plugin.zip")
+    package(args.bin_dir / "gpt62-v4.exe", contestant / "manifest.json",
+            contestant / "README.md", contestant, args.out / "GPT-6.2-v4-plugin.zip")
     output = args.out / "Tank-AI-Arena-Windows-x64.zip"
     write_zip(output, [
         ("Arena.exe", host),
