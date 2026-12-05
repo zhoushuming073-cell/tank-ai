@@ -47,10 +47,11 @@ jobs:
           $data = Join-Path $env:RUNNER_TEMP "Kimi v2 Arena Smoke"
           $zip = (Resolve-Path arena/dist/Kimi-v2-plugin.zip).Path
           $exe = (Resolve-Path arena/target/release/Arena.exe).Path
-          & $exe --smoke-ffa $zip $data
-          if ($LASTEXITCODE -ne 0) {
-            Get-ChildItem $data -Recurse -Include smoke-error.txt,result.json,free-for-all.json | Get-Content | Write-Host
-            throw "Kimi ten-tank smoke failed with exit code $LASTEXITCODE"
+          $arguments = '--smoke-ffa "' + $zip + '" "' + $data + '"'
+          $process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-ChildItem $data -Recurse -File | ForEach-Object { Write-Host $_.FullName; Get-Content $_.FullName | Write-Host }
+            throw "Kimi ten-tank smoke failed with exit code $($process.ExitCode)"
           }
           if (!(Test-Path (Join-Path $data "free-for-all.json"))) {
             throw "Kimi ten-tank smoke produced no spectator frames"
