@@ -43,3 +43,8 @@ cargo test --release --locked --test gpt_6_2 benchmark_active -- --ignored --noc
 The integration smoke test now exercises a real first decision in a 10-tank `Physics::Compatible` melee and verifies the controller returns a legal action. The older two-seat smoke and optional active-baseline benchmarks remain.
 
 **Validation status:** this editing environment has neither `rustc`/`cargo` nor GitHub network access, so Rust compilation, wall-clock latency under the 100 ms budget, and actual match win rate have not been measured here. No performance or win-rate improvement is claimed. The synthetic HMM experiment is retained as a filter diagnostic only; it is not gameplay evidence. A Windows release build and multi-seed, seat-varied FFA benchmark are still required before treating v4 as empirically stronger.
+
+
+## Packaging boundary
+
+This branch updates the reusable `src/bots/gpt_6_2.rs` Bot implementation and its tests. The checked-in Windows desktop sample package under `arena/contestants/gpt-6.2` remains the separately pinned GPT-6.2 v3 snapshot; this branch does not silently replace that release artifact or claim to have produced a v4 ZIP. Promoting v4 to a desktop plugin requires a deliberate contestant snapshot/version bump and a matching update to the Windows workflow's source-hash pin, followed by the Windows package and 10-tank FFA smoke tests.
