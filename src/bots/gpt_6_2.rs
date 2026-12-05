@@ -183,7 +183,7 @@ fn danger(p:Pose,s:f64,scale:f64,ts:&[Threat])->f64 {
     let mut cost=0.0;
     for t in ts {
         if p.p.dist2(t.p)>(0.65*scale).powi(2) {continue;}
-        let d=shape_dist(p,s,t.p)/scale;
+        let d=(shape_dist(p,s,t.p)-BULLET_RADIUS)/scale;
         if d<=0.0 {cost+=t.weight*(250.0-60.0*d);}
         else if d<0.18 {cost+=t.weight*9.0*(1.0-d/0.18).powi(2);}
     }
@@ -317,7 +317,7 @@ fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
         if ray.bounced && i>=OWNER_GRACE as usize && i+1<own.len() {
             let q=own[i+1];
             if ray.p.dist2(q.p)<(scale*0.65).powi(2) {
-                let d=shape_dist(q,own_scale,ray.p)/scale;
+                let d=(shape_dist(q,own_scale,ray.p)-BULLET_RADIUS)/scale;
                 if d<=0.0 { return -3.0; }
                 if d<0.065 { self_risk=self_risk.max(0.50*(1.0-d/0.065)); }
             }
@@ -328,7 +328,7 @@ fn shot_value(g:&WallGrid,p:Pose,scale:f64,enemy:&TankView,paths:&[Vec<Pose>],
             // The target moves on the firing tick before the projectile advances.
             let ep=path[(i+1+delay).min(path.len()-1)];
             if ray.p.dist2(ep.p)>(scale*0.65).powi(2) { continue; }
-            let d=shape_dist(ep,enemy.display_scale,ray.p)/scale;
+            let d=(shape_dist(ep,enemy.display_scale,ray.p)-BULLET_RADIUS)/scale;
             if d<=0.0 { values[j]=discount;hit[j]=true; }
             else if d<0.12 { values[j]=values[j].max(0.18*discount*(1.0-d/0.12)); }
         }
@@ -354,7 +354,7 @@ impl Node {
     }
 }
 fn known_hit(p:Pose,s:f64,scale:f64,ts:&[Threat])->bool {
-    ts.iter().any(|t|t.weight>=1.0 && p.p.dist2(t.p)<(0.65*scale).powi(2) && shape_dist(p,s,t.p)<=0.0)
+    ts.iter().any(|t|t.weight>=1.0 && p.p.dist2(t.p)<(0.65*scale).powi(2) && shape_dist(p,s,t.p)<=BULLET_RADIUS)
 }
 fn node_cmp(a:&Node,b:&Node)->std::cmp::Ordering {
     b.hit_at.cmp(&a.hit_at).then_with(||a.rank.total_cmp(&b.rank))
