@@ -53,7 +53,8 @@ jobs:
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP "Arena Windows Smoke"
-          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData (Join-Path $root "data") -LocalData (Join-Path $root "desktop-melee") -FreeForAll -Screenshot (Join-Path (Resolve-Path arena/dist) "Tank-AI-Arena-Live.png")
+          $registered = Join-Path $root "free-for-all"
+          ./arena/scripts/test_desktop.ps1 -Arena (Join-Path $root "app/Arena.exe") -RegisteredData $registered -LocalData (Join-Path $root "desktop-melee") -FreeForAll -Screenshot (Join-Path (Resolve-Path arena/dist) "Tank-AI-Arena-Live.png")
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.validate-packages.outcome == 'success' }}
         with:
