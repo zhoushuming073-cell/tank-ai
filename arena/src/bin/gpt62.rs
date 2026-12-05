@@ -1,12 +1,16 @@
 use std::io::{self, BufReader, BufWriter};
 
 use anyhow::{ensure, Context, Result};
-use tank_ai_arena::protocol::{self, Incoming, Reply, MAX_OBSERVE_BYTES, TICK_HZ, VERSION};
+use tank_ai_arena::protocol::{
+    self, Incoming, Reply, FULL_FIELD_VERSION, MAX_OBSERVE_BYTES, TICK_HZ,
+};
 
-// The unchanged contestant source imports these names from its crate root.
+// The contestant source imports these names from its crate root.
 pub use tank_ai::{Action, Bot, Observation, TankView};
 #[path = "../../contestants/gpt-6.2/bot.rs"]
 mod contestant;
+
+const MAX_SEATS: usize = 10;
 
 fn run() -> Result<()> {
     let mut input = BufReader::new(io::stdin().lock());
@@ -21,14 +25,14 @@ fn run() -> Result<()> {
         anyhow::bail!("expected init");
     };
     ensure!(
-        protocol_version == VERSION && seat < 2 && tick_hz == TICK_HZ,
+        protocol_version == FULL_FIELD_VERSION && seat < MAX_SEATS && tick_hz == TICK_HZ,
         "invalid init"
     );
     let mut bot = contestant::Gpt62::new();
     protocol::write_reply(
         &mut output,
         &Reply::Ready {
-            protocol_version: VERSION,
+            protocol_version: FULL_FIELD_VERSION,
         },
     )?;
 

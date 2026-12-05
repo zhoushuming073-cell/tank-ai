@@ -39,5 +39,9 @@ name = "Arena"
 path = "src/main.rs"
 
 [[bin]]
-name = "gpt62-v3"
+name = "gpt62-v4"
 path = "src/bin/gpt62.rs"
+
+[[bin]]
+name = "test_v1_fixture"
+path = "src/bin/test_v1_fixture.rs"

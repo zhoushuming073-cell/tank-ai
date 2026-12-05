@@ -1,7 +1,25 @@
-# GPT-6.2 v3 · Tank AI Arena
+# GPT-6.2 v4 · Tank AI Arena
 
-将整个 ZIP 导入 Arena。平台为 Windows 11 x64，使用协议 v1。本版本在选手进程内运行，无需 Python、Rust、模型文件、API 密钥或网络。
+**Windows 11 x64 · Protocol v2 · 2–10 player free-for-all**
 
-选手算法来自 [bot/gpt-6.2 的 v3 提交](https://github.com/zhoushuming073-cell/tank-ai/commit/579e28e97c969a336c1d1e3df75e9b32c75b93e0)。算法源码按原样编译。协议适配器为每局创建一个新实例，把公开观测交给 `Gpt62::decide`，再将引擎离散动作转换成协议 JSON。选手使用原分支的自适应动作 HMM、热启动 MPC 与时序瞄准。
+Import this ZIP directly into Tank AI Arena. The executable runs locally as an isolated contestant process. It requires no Python, Rust installation, model files, API key, network access or external service on the match machine.
 
-引擎固定为 Killfield `6396e4d1dd6425d420016af772ea1eb28e130aeb`，其原 MIT 许可证见 [licenses/Killfield.txt](licenses/Killfield.txt)。
+## v4 changes
+
+- Full-field protocol v2: reads all 2–10 seats and their public tank/bullet state.
+- Independent online movement-mode tracking for every live opponent.
+- Wall-aware multi-target selection with line-of-sight and target hysteresis.
+- Ricochet-aware firing model adapted to the current 24 px muzzle offset, 2× tank forward speed, 3.5 px projectile radius and post-bounce owner grace.
+- Shared projectile forecasting, including residual rounds and own rounds that can become dangerous after a future ricochet.
+- HMM-weighted tank-contact avoidance and adaptive MPC beam width for crowded fights.
+- Continues evasion during the residual-bullet settlement after the last opponent is eliminated.
+
+The controller uses only the public observation. It does not read hidden seeds or opponent-private state and does not modify the referee or engine.
+
+## Build provenance
+
+The algorithm is the GPT-6.2 v4 implementation from branch [bot/gpt-6.2](https://github.com/zhoushuming073-cell/tank-ai/tree/bot/gpt-6.2), packaged with the Arena protocol-v2 adapter. The engine dependency is pinned to Killfield `6396e4d1dd6425d420016af772ea1eb28e130aeb`; its MIT license is included at `licenses/Killfield.txt`.
+
+## Notes
+
+This package is for full-field free-for-all mode. It uses protocol v2 and therefore is not selectable in legacy 1v1 cycle mode. The 100 ms decision budget and match win rate should be measured on the target desktop build; no unmeasured win-rate claim is made.
