@@ -2,6 +2,7 @@ use kf_engine::{
     constants::BULLETLIFETIME,
     game::{bullet_update, Event, Game, HitRecord},
 };
+use crate::{arena_physics::ArenaPhysics, Physics};
 
 // 25 Hz: round 0.15 s and 0.10 s up to whole engine steps.
 const FIRE_INTERVAL: u32 = 4;
@@ -9,20 +10,45 @@ const OWNER_GRACE: i32 = 3;
 
 pub struct Weapons {
     ready_at: Vec<u32>,
+    refined: Option<ArenaPhysics>,
 }
 
 impl Weapons {
     pub fn new(seats: usize) -> Self {
-        Self { ready_at: vec![0; seats] }
+        Self { ready_at: vec![0; seats], refined: None }
+    }
+
+    pub fn for_game(game: &Game, physics: Physics) -> Self {
+        let mut weapons = Self::new(game.tanks_count);
+        if physics.fixed_board() { weapons.refined = Some(ArenaPhysics::new(game, physics)); }
+        weapons
     }
 
     pub fn prepare(&self, game: &mut Game, tick: u32) {
+        if self.refined.is_some() { ArenaPhysics::prepare(game, tick); }
         for (tank, &ready_at) in game.tanks.iter_mut().zip(&self.ready_at) {
             tank.trigger_released = tick >= ready_at;
         }
     }
 
     pub fn step(&mut self, game: &mut Game, tick: u32) -> Vec<Event> {
+        if let Some(physics) = &self.refined {
+            physics.step(game, tick);
+        } else {
+            self.legacy_step(game);
+        }
+        for event in &game.events {
+            if let Event::Fire(seat) = event {
+                self.ready_at[*seat] = tick + FIRE_INTERVAL;
+            }
+        }
+        if game.alive_count == 0 && !game.frozen {
+            game.events.push(Event::RoundEnd(None));
+        }
+        game.events.clone()
+    }
+
+    fn legacy_step(&self, game: &mut Game) {
         // Let Killfield move all tanks and create their new shots. Advance
         // existing shots below so the match can use its own hit rules with the
         // engine's original projectile motion, wall probes and lifetime.
@@ -33,11 +59,6 @@ impl Weapons {
         active.extend(fresh);
         game.bullets = active;
 
-        for event in &game.events {
-            if let Event::Fire(seat) = event {
-                self.ready_at[*seat] = tick + FIRE_INTERVAL;
-            }
-        }
         if !game.frozen {
             for index in 0..active_len {
                 self.advance(game, index);
@@ -53,10 +74,6 @@ impl Weapons {
         for bullet in &game.bullets {
             game.tanks[bullet.owner].bullets_fired += 1;
         }
-        if game.alive_count == 0 && !game.frozen {
-            game.events.push(Event::RoundEnd(None));
-        }
-        game.events.clone()
     }
 
     fn advance(&self, game: &mut Game, index: usize) {

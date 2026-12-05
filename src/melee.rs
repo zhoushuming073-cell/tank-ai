@@ -3,7 +3,7 @@ use kf_engine::{
     game::{Event, Game},
 };
 
-use crate::{observation, snapshot, weapons::Weapons, Action, Observation};
+use crate::{arena_physics, observation, snapshot, weapons::Weapons, Action, Hit, MatchUpdate, Observation, Rules};
 
 pub const MIN_TANKS: usize = 2;
 pub const MAX_TANKS: usize = 10;
@@ -27,12 +27,28 @@ pub struct Result {
 pub fn play(
     seed: u32,
     ready: &[bool],
-    mut decide: impl FnMut(&Observation<'_>, &mut [Option<Action>]),
+    decide: impl FnMut(&Observation<'_>, &mut [Option<Action>]),
     mut observe: impl FnMut(&Observation<'_>),
 ) -> Result {
+    play_controlled(seed, ready, Rules::LEGACY, decide, |update| {
+        if let MatchUpdate::Frame(frame) = update {
+            observe(frame);
+        }
+        Ok::<_, std::convert::Infallible>(())
+    }).unwrap()
+}
+
+pub fn play_controlled<E>(
+    seed: u32,
+    ready: &[bool],
+    rules: Rules,
+    mut decide: impl FnMut(&Observation<'_>, &mut [Option<Action>]),
+    mut observe: impl FnMut(MatchUpdate<'_>) -> std::result::Result<(), E>,
+) -> std::result::Result<Result, E> {
     assert!((MIN_TANKS..=MAX_TANKS).contains(&ready.len()));
     let mut game = Game::new(seed, ready.len());
-    let mut weapons = Weapons::new(ready.len());
+    if rules.physics.fixed_board() { arena_physics::setup(&mut game, rules.physics); }
+    let mut weapons = Weapons::for_game(&game, rules.physics);
     let mut eliminated_at = vec![None; ready.len()];
     for (seat, &ready) in ready.iter().enumerate() {
         if !ready {
@@ -51,9 +67,9 @@ pub fn play(
         weapons.prepare(&mut game, tick);
         let (tanks, bullets) = snapshot(&game);
         let frame = observation(&game, tick, 0, &tanks, &bullets);
-        observe(&frame);
+        observe(MatchUpdate::Frame(&frame))?;
         if let Some(outcome) = outcome {
-            return Result { outcome, ticks: tick, eliminated_at };
+            return Ok(Result { outcome, ticks: tick, eliminated_at });
         }
 
         for (seat, tank) in tanks.iter().enumerate() {
@@ -75,6 +91,7 @@ pub fn play(
         tick += 1;
         for event in events {
             match event {
+                Event::Hit { owner, victim } => observe(MatchUpdate::Hit(Hit { tick, owner, victim }))?,
                 Event::Destroy(seat) => eliminated_at[seat] = Some(tick),
                 Event::RoundEnd(winner) => {
                     outcome = Some(winner.map_or(Outcome::AllEliminated, Outcome::Winner));
@@ -84,7 +101,7 @@ pub fn play(
         }
         // The engine's settlement countdown starts when one tank remains.
         // Earlier eliminations do not give surviving tanks extra match time.
-        if outcome.is_none()
+        if rules.timed && outcome.is_none()
             && ((game.alive_count > 1 && tick >= DUEL_FRAMES)
                 || tick >= DUEL_FRAMES + DUEL_GRACE_FRAMES)
         {

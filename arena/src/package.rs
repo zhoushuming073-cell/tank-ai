@@ -29,15 +29,31 @@ pub struct Manifest {
     pub assets: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plugin {
     pub manifest: Manifest,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_name: Option<String>,
 }
 
+// The import filename is presentation metadata. The manifest and hash still
+// identify the same locked package when it is renamed or replayed.
+impl PartialEq for Plugin {
+    fn eq(&self, other: &Self) -> bool {
+        self.manifest == other.manifest && self.sha256 == other.sha256
+    }
+}
+
+impl Eq for Plugin {}
+
 impl Plugin {
+    pub fn display_name(&self) -> &str {
+        self.archive_name.as_deref().unwrap_or(&self.manifest.name)
+    }
+
     pub fn label(&self) -> String {
-        format!("{}  ·  v{}", self.manifest.name, self.manifest.version)
+        format!("{}  ·  v{}", self.display_name(), self.manifest.version)
     }
 }
 
@@ -93,7 +109,11 @@ impl Store {
         let mut zip = File::open(&zip_path)?;
         let sha256 = hash(&mut zip)?;
         let manifest = inspect(zip, None)?;
-        let plugin = Plugin { manifest, sha256 };
+        let plugin = Plugin {
+            manifest,
+            sha256,
+            archive_name: archive_name(source),
+        };
         write_json(&stage.path().join("plugin.json"), &plugin)?;
         let dest = self.installed_dir(&plugin);
         fs::create_dir_all(dest.parent().context("missing plugin parent")?)?;
@@ -116,15 +136,57 @@ impl Store {
                 .ok()
                 == Some(&plugin.sha256)
             {
+                if installed.archive_name != plugin.archive_name {
+                    write_json(&dest.join("plugin.json"), &plugin)?;
+                }
                 return Ok((Import::AlreadyInstalled, plugin));
             }
             let mut replacement = NamedTempFile::new_in(&dest)?;
             io::copy(&mut File::open(zip_path)?, &mut replacement)?;
             replacement.as_file().sync_all()?;
             replacement.persist(&archive_path)?;
+            if installed.archive_name != plugin.archive_name {
+                write_json(&dest.join("plugin.json"), &plugin)?;
+            }
             return Ok((Import::Repaired, plugin));
         }
         Ok((Import::Installed, plugin))
+    }
+
+    /// Older receipts can recover their names when the original ZIPs are still
+    /// next to the executable. Only an exact checksum match can supply a name.
+    pub fn recover_archive_names(&self, folder: &Path, catalog: &mut Catalog) -> Result<()> {
+        let mut missing: BTreeMap<_, _> = catalog
+            .plugins
+            .iter_mut()
+            .filter(|plugin| plugin.archive_name.is_none())
+            .map(|plugin| (plugin.sha256.clone(), plugin))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut archives: Vec<_> = fs::read_dir(folder)?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ZIP"))
+            })
+            .collect();
+        archives.sort();
+        for path in archives {
+            let Ok(digest) = File::open(&path).and_then(|mut file| hash(&mut file)) else {
+                continue;
+            };
+            if let Some(plugin) = missing.remove(&digest) {
+                plugin.archive_name = archive_name(&path);
+                write_json(&self.installed_dir(plugin).join("plugin.json"), plugin)?;
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn catalog(&self) -> Result<Catalog> {
@@ -220,6 +282,11 @@ impl Store {
     }
 }
 
+fn archive_name(path: &Path) -> Option<String> {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
 fn hash(file: &mut File) -> io::Result<String> {
     if file.metadata()?.len() > MAX_ZIP {
         return Err(io::Error::new(
@@ -306,7 +373,10 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         "invalid version (expected x.y.z)"
     );
     ensure!(
-        matches!(manifest.protocol_version, protocol::VERSION | protocol::FULL_FIELD_VERSION),
+        matches!(
+            manifest.protocol_version,
+            protocol::VERSION | protocol::FULL_FIELD_VERSION
+        ),
         "unsupported protocol {}",
         manifest.protocol_version
     );

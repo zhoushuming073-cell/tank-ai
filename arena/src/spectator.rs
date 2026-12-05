@@ -1,5 +1,12 @@
 use serde::Serialize;
-use tank_ai::Observation;
+use tank_ai::{Observation, Physics};
+
+pub enum Update<'a> {
+    Match(tank_ai::MatchUpdate<'a>),
+    Fault { tick: u32, seat: usize, message: &'a str },
+}
+
+pub type Observer<'a> = dyn FnMut(Update<'_>) -> anyhow::Result<()> + 'a;
 
 #[derive(Serialize)]
 pub struct Tank {
@@ -12,6 +19,7 @@ pub struct Tank {
 
 #[derive(Serialize)]
 pub struct Bullet {
+    pub id: u32,
     pub x: f64,
     pub y: f64,
     pub owner: usize,
@@ -23,6 +31,7 @@ pub struct Frame {
     pub game: u32,
     pub swapped: bool,
     pub free_for_all: bool,
+    pub physics: Physics,
     pub tick: u32,
     pub width: f64,
     pub height: f64,
@@ -43,6 +52,7 @@ impl Frame {
             game,
             swapped,
             free_for_all: false,
+            physics: Physics::Legacy,
             tick: view.tick,
             width: view.map_width as f64 * view.scale,
             height: view.map_height as f64 * view.scale,
@@ -57,6 +67,7 @@ impl Frame {
                 alive: tank.alive,
             }).collect(),
             bullets: view.bullets.iter().map(|bullet| Bullet {
+                id: bullet.id,
                 x: bullet.x,
                 y: bullet.y,
                 owner: bullet.owner,

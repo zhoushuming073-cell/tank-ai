@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use serde::Serialize;
-use tank_ai::{melee, Action, BulletView, Observation};
+use tank_ai::{melee, Action, BulletView, Hit, MatchUpdate, Observation, Physics, Rules};
 
 use crate::package::{Plugin, Store};
 use crate::protocol::{Reply, Request, TICK_HZ, VERSION};
+use crate::spectator::{Observer, Update};
 use crate::worker::Worker;
 use crate::{ARENA_VERSION, ENGINE_COMMIT};
 
@@ -43,6 +44,9 @@ pub struct Report {
     pub applied_ticks: u32,
     pub winner: Option<usize>,
     pub end: End,
+    pub timed: bool,
+    pub physics: Physics,
+    pub hits: Vec<Hit>,
     pub entrants: Vec<Entrant>,
     #[serde(skip)]
     pub directory: PathBuf,
@@ -54,7 +58,24 @@ pub fn run(
     seed: u32,
     decision_ms: u64,
     plugins: Vec<Plugin>,
-    observe: impl FnMut(&Observation<'_>),
+    mut observe: impl FnMut(&Observation<'_>),
+) -> Result<Report> {
+    run_observed(store, data, seed, decision_ms, plugins, Rules::LEGACY, &mut |update| {
+        if let Update::Match(MatchUpdate::Frame(frame)) = update {
+            observe(frame);
+        }
+        Ok(())
+    })
+}
+
+pub fn run_observed(
+    store: &Store,
+    data: &Path,
+    seed: u32,
+    decision_ms: u64,
+    plugins: Vec<Plugin>,
+    rules: Rules,
+    observe: &mut Observer<'_>,
 ) -> Result<Report> {
     ensure!((MIN_TANKS..=MAX_TANKS).contains(&plugins.len()), "choose 2–10 contestants");
     ensure!((10..=10_000).contains(&decision_ms), "decision budget must be 10–10000 ms");
@@ -111,7 +132,14 @@ pub fn run(
 
     let ready: Vec<_> = workers.iter().map(Option::is_some).collect();
     let mut targets = vec![None; workers.len()];
-    let result = melee::play(seed, &ready, |view, actions| {
+    let pending = std::cell::RefCell::new(Vec::new());
+    for (seat, entrant) in entrants.iter().enumerate() {
+        if let Some(message) = &entrant.fault {
+            observe(Update::Fault { tick: 0, seat, message })?;
+        }
+    }
+    let mut hits = Vec::new();
+    let result = melee::play_controlled(seed, &ready, rules, |view, actions| {
         let deadline = Instant::now() + Duration::from_millis(decision_ms);
         // Send the same pre-step frame to every living contestant before
         // receiving any decision. No contestant observes an earlier action.
@@ -132,7 +160,9 @@ pub fn run(
             };
             if let Err(error) = sent {
                 actions[seat] = None;
-                fault(&mut workers[seat], entry, format!("tick {}: {error:#}", view.tick));
+                let message = format!("tick {}: {error:#}", view.tick);
+                pending.borrow_mut().push((view.tick, seat, message.clone()));
+                fault(&mut workers[seat], entry, message);
             }
         }
         for (seat, (worker, entry)) in workers.iter_mut().zip(&mut entrants).enumerate() {
@@ -147,10 +177,22 @@ pub fn run(
                     Err(error) => format!("{error:#}"),
                 };
                 actions[seat] = None;
-                fault(worker, entry, format!("tick {}: {error}", view.tick));
+                let message = format!("tick {}: {error}", view.tick);
+                pending.borrow_mut().push((view.tick, seat, message.clone()));
+                fault(worker, entry, message);
             }
         }
-    }, observe);
+    }, |update| {
+        for (tick, seat, message) in pending.borrow_mut().drain(..) {
+            observe(Update::Fault { tick, seat, message: &message })?;
+        }
+        if let MatchUpdate::Hit(hit) = update {
+            hits.push(hit);
+            observe(Update::Match(MatchUpdate::Hit(hit)))
+        } else {
+            observe(Update::Match(update))
+        }
+    })?;
 
     for ((worker, entry), eliminated_at) in workers.iter_mut().zip(&mut entrants).zip(result.eliminated_at) {
         entry.eliminated_at = eliminated_at;
@@ -178,6 +220,9 @@ pub fn run(
         applied_ticks: result.ticks,
         winner,
         end,
+        timed: rules.timed,
+        physics: rules.physics,
+        hits,
         entrants,
         directory: directory.path().to_owned(),
     };

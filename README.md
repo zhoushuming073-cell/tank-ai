@@ -62,7 +62,7 @@ python -m http.server 8000 --directory killfield/viewer
 
 可以先尝试让坦克追踪目标、保持合适距离、躲避炮弹；再逐步加入弹道预测、目标选择、战场态势评估和更复杂的策略。
 
-当前代码中的 Bot 接口与观测字段见 **[BOT_API.md](BOT_API.md)**。接口会随着多人竞技机制的完善继续演进。
+参赛选手可以直接依据 **[竞技场参数与调参指南](arena/GAME_RULES.md)** 对齐桌面的 12×9 地图、运动、弹道和计分规则。接口与观测字段见 [Rust Bot API](BOT_API.md) 和 [桌面插件协议](arena/PLUGIN_ARCHITECTURE.md)。
 
 ## 🏁 项目进展
 

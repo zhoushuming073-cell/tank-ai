@@ -1,4 +1,6 @@
 use kf_engine::{duel::{apply_duel_action, duel_game, duel_settle, DuelState, Opponent, Outcome}, game::Game};
+mod arena_physics;
+pub use arena_physics::{Physics, Rules};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Action(u16);
 impl Action {
@@ -34,6 +36,19 @@ pub struct Observation<'a> {
 pub trait Bot { fn decide(&mut self, obs:&Observation<'_>) -> Action; }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultKind { Seat0, Seat1, Draw }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Hit {
+    pub tick: u32,
+    pub owner: usize,
+    pub victim: usize,
+}
+
+pub enum MatchUpdate<'a> {
+    Frame(&'a Observation<'a>),
+    Hit(Hit),
+}
 fn snapshot(g:&Game) -> (Vec<TankView>,Vec<BulletView>) {
     let tanks=g.tanks.iter().map(|t| TankView{x:t.x,y:t.y,rotation:t.rotation,alive:t.alive,forward_speed:t.forward_speed,backup_speed:t.backup_speed,turn_speed:t.turn_speed,display_scale:t.display_scale,bullets_fired:t.bullets_fired,trigger_released:t.trigger_released}).collect();
     let bullets=g.bullets.iter().filter(|b| !b.removed).map(|b| BulletView{id:b.id,owner:b.owner,x:b.x,y:b.y,x_speed:b.x_speed,y_speed:b.y_speed,lifetime:b.lifetime,deadly:b.deadly,has_bounced:b.has_bounced}).collect();
@@ -81,19 +96,34 @@ pub fn play_with<E>(
 /// Publish the initial state, each subsequent tick and the final settled frame.
 pub fn play_with_observer<E>(
     seed: u32,
-    mut decide: impl FnMut([Observation<'_>; 2], [bool; 2]) -> Result<[Action; 2], E>,
+    decide: impl FnMut([Observation<'_>; 2], [bool; 2]) -> Result<[Action; 2], E>,
     mut observe: Option<&mut dyn FnMut(&Observation<'_>)>,
 ) -> Result<ResultKind, E> {
+    play_controlled(seed, Rules::LEGACY, decide, |update| {
+        if let (Some(observe), MatchUpdate::Frame(frame)) = (observe.as_deref_mut(), update) {
+            observe(frame);
+        }
+        Ok(())
+    })
+}
+
+/// Run the same duel with host-controlled observation and an optional legacy clock.
+pub fn play_controlled<E>(
+    seed: u32,
+    rules: Rules,
+    mut decide: impl FnMut([Observation<'_>; 2], [bool; 2]) -> Result<[Action; 2], E>,
+    mut observe: impl FnMut(MatchUpdate<'_>) -> Result<(), E>,
+) -> Result<ResultKind, E> {
     let mut g=duel_game(seed,Opponent::Frozen);
+    if rules.physics.fixed_board() { arena_physics::setup(&mut g, rules.physics); }
     let mut s=DuelState::new(seed,Opponent::Frozen,&g);
-    let mut weapons = weapons::Weapons::new(2);
+    let round = g.round_number;
+    let mut weapons = weapons::Weapons::for_game(&g, rules.physics);
     loop {
         weapons.prepare(&mut g, s.frames);
         let (tanks,bullets)=snapshot(&g);
         let obs = |seat| observation(&g, s.frames, seat, &tanks, &bullets);
-        if let Some(observe) = observe.as_deref_mut() {
-            observe(&obs(0));
-        }
+        observe(MatchUpdate::Frame(&obs(0)))?;
         let alive = [tanks[0].alive, tanks[1].alive];
         let [aa, bb] = decide([obs(0), obs(1)], alive)?;
         let aa = if alive[0] { aa } else { Action::IDLE };
@@ -102,16 +132,25 @@ pub fn play_with_observer<E>(
         s.record_action(aa.0);
         s.before_step_with(&mut g,Some(bb.0));
         let events = weapons.step(&mut g, s.frames);
+        for event in &events {
+            if let kf_engine::game::Event::Hit { owner, victim } = *event {
+                observe(MatchUpdate::Hit(Hit { tick: s.frames + 1, owner, victim }))?;
+            }
+        }
         let result = match duel_settle(&g, &mut s, &events).outcome {
             Outcome::Running => continue,
             Outcome::Win => ResultKind::Seat0,
             Outcome::Loss => ResultKind::Seat1,
+            Outcome::Draw if !rules.timed && g.round_number == round => {
+                // Only the training clock produced a draw. Let the original
+                // engine continue until its RoundEnd (including double death).
+                s.outcome = Outcome::Running;
+                continue;
+            }
             Outcome::DoubleDeath | Outcome::Draw => ResultKind::Draw,
         };
-        if let Some(observe) = observe.as_deref_mut() {
-            let (tanks, bullets) = snapshot(&g);
-            observe(&observation(&g, s.frames, 0, &tanks, &bullets));
-        }
+        let (tanks, bullets) = snapshot(&g);
+        observe(MatchUpdate::Frame(&observation(&g, s.frames, 0, &tanks, &bullets)))?;
         return Ok(result);
     }
 }
@@ -138,6 +177,20 @@ mod weapons;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_duels_and_melees_can_pass_the_legacy_clock() {
+        let stop = kf_engine::duel::DUEL_FRAMES + kf_engine::duel::DUEL_GRACE_FRAMES + 1;
+        let observe = |update: MatchUpdate<'_>| match update {
+            MatchUpdate::Frame(frame) if frame.tick == stop => Err(stop),
+            _ => Ok(()),
+        };
+        let rules = Rules { timed: false, physics: Physics::Compatible };
+        let duel = play_controlled(12345, rules, |_, _| Ok([Action::IDLE; 2]), observe);
+        assert_eq!(duel.unwrap_err(), stop);
+        let melee = melee::play_controlled(12345, &[true; 2], rules, |_, _| {}, observe);
+        assert_eq!(melee.err(), Some(stop));
+    }
+
     #[test] fn action_mapping(){
         for t in -1..=1 {for r in -1..=1 {for f in [false,true] {
             assert_eq!(kf_engine::score::CANDIDATES[Action::new(t,r,f).0 as usize],[(t+1) as u8,(r+1) as u8,f as u8]);

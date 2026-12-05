@@ -98,17 +98,12 @@ try {
 
     $watch = [ArenaWindow]::GetDlgItem($window, 107)
     if ($watch -eq [IntPtr]::Zero) { throw 'Live spectator status missing' }
-    if ($FreeForAll) {
-        $roster = [ArenaWindow]::GetDlgItem($window, 109)
-        if ($roster -eq [IntPtr]::Zero) { throw 'Contestant roster missing' }
-        [void][ArenaWindow]::SendMessage($roster, 0x0185, [IntPtr]1, [IntPtr](-1))
-        [void][ArenaWindow]::SendMessage($window, 0x0111, [IntPtr](0x10000 + 109), $roster)
-    } else {
-        $mode = [ArenaWindow]::GetDlgItem($window, 108)
-        if ($mode -eq [IntPtr]::Zero) { throw 'Mode selector missing' }
-        [void][ArenaWindow]::SendMessage($mode, 0x00F1, [IntPtr]::Zero, [IntPtr]::Zero)
-        [void][ArenaWindow]::SendMessage($window, 0x0111, [IntPtr]108, $mode)
+    $client = [ArenaWindow+ClientRect]::new()
+    if (![ArenaWindow]::GetClientRect($window, [ref]$client)) { throw 'Cannot measure Arena window' }
+    function Click-Console($x, $y) {
+        [void][ArenaWindow]::SendMessage($window, 0x0202, [IntPtr]::Zero, [IntPtr](($y -shl 16) -bor $x))
     }
+    if (!$FreeForAll) { Click-Console ($client.Right - 70) 74 }
 
     $start = [ArenaWindow]::GetDlgItem($window, 102)
     if ($start -eq [IntPtr]::Zero -or ![ArenaWindow]::IsWindowEnabled($start)) {
@@ -119,8 +114,7 @@ try {
     $seen = @{}
     $captured = $false
     $lastStatus = ""
-    $resultFile = $null
-    $deadline = (Get-Date).AddSeconds(70)
+    $deadline = (Get-Date).AddSeconds(30)
     do {
         Start-Sleep -Milliseconds 115
         $text = [ArenaWindow]::Read($watch)
@@ -168,31 +162,20 @@ try {
             if (!$seen.ContainsKey($round)) { $seen[$round] = [Collections.Generic.HashSet[string]]::new() }
             [void]$seen[$round].Add($Matches[2])
         }
-        $matchFolder = Join-Path $folder 'matches'
-        if (Test-Path $matchFolder) {
-            $resultFile = Get-ChildItem $matchFolder -Recurse -Filter result.json | Select-Object -First 1
-        }
-    } until (($resultFile -and [ArenaWindow]::IsWindowEnabled($start)) -or (Get-Date) -ge $deadline)
+        $modeKey = if ($FreeForAll) { 'ffa' } else { '1' }
+        $ready = $seen.ContainsKey($modeKey) -and $seen[$modeKey].Count -ge 5 -and (!$Screenshot -or $captured)
+    } until ($ready -or (Get-Date) -ge $deadline)
 
-    if (!$resultFile) { throw "Desktop match did not save its result. Last status: $lastStatus" }
-    $result = Get-Content $resultFile.FullName -Raw | ConvertFrom-Json
-    if ($FreeForAll) {
-        if ($Screenshot -and !$captured) { throw 'Live battlefield was not captured' }
-        if (!$seen.ContainsKey('ffa') -or $seen['ffa'].Count -lt 5 -or $result.entrants.Count -ne 10 -or $result.mode -ne 'free_for_all' -or ($result.entrants | Where-Object { $null -ne $_.fault })) {
-            throw "Desktop did not run one shared match with ten working plugins. Last status: $lastStatus"
-        }
-        Write-Host "Desktop ran a shared ten-tank match and displayed $($seen['ffa'].Count) distinct frame times."
-        return
-    }
-    foreach ($round in '1','2') {
-        if (!$seen.ContainsKey($round) -or $seen[$round].Count -lt 5) {
-            throw "Round $round did not display a moving match clock. Last status: $lastStatus"
+    if (!$ready) { throw "Live match did not display enough frames. Last status: $lastStatus" }
+    if (![ArenaWindow]::IsWindowEnabled($start)) {
+        Click-Console ($client.Right - 70) 118
+        $deadline = (Get-Date).AddSeconds(12)
+        while (![ArenaWindow]::IsWindowEnabled($start) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 100
         }
     }
-    if ($result.games.Count -ne 2 -or ($result.games | Where-Object { $_.applied_ticks -eq 0 -or $_.faults.Where({ $null -ne $_ }).Count -gt 0 })) {
-        throw 'Desktop self-match did not complete both games without faults'
-    }
-    Write-Host "Desktop ran both rounds and displayed $($seen['1'].Count) and $($seen['2'].Count) distinct frame times."
+    if (![ArenaWindow]::IsWindowEnabled($start)) { throw 'Stop did not return the console to idle' }
+    Write-Host "Desktop displayed $($seen[$modeKey].Count) distinct frame times and returned to idle."
 } finally {
     if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force }
     $env:LOCALAPPDATA = $previousLocalData

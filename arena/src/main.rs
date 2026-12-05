@@ -13,6 +13,12 @@ use tank_ai_arena::spectator::Frame;
 mod desktop;
 #[cfg(windows)]
 mod battlefield;
+#[cfg(windows)]
+mod tournament;
+#[cfg(windows)]
+mod sidebar;
+#[cfg(windows)]
+mod video;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);

@@ -1,6 +1,6 @@
 # 制作 Tank AI Arena v1 选手插件
 
-发给选手开发者的输入包括本文件、[协议规范](PLUGIN_ARCHITECTURE.md) 和 [Rust Bot API](../BOT_API.md)。GPT-6.2 v3 的 [适配器](src/bin/gpt62.rs)、[清单](contestants/gpt-6.2/manifest.json) 和 [打包脚本](scripts/package_plugin.py) 可直接作参考。
+发给选手开发者的输入包括本文件、[竞技场参数与调参指南](GAME_RULES.md)、[协议规范](PLUGIN_ARCHITECTURE.md) 和 [Rust Bot API](../BOT_API.md)。GPT-6.2 v3 的 [适配器](src/bin/gpt62.rs)、[清单](contestants/gpt-6.2/manifest.json) 和 [打包脚本](scripts/package_plugin.py) 可直接作参考。
 
 同图混战的新插件可在清单、`init` 与 `ready` 声明协议 v2，直接读取 2–10 台坦克的全场公开状态。原有 v1 包可直接转入兼容模式。字段见[混战协议](PLUGIN_ARCHITECTURE.md#同图混战与完整战场协议)。
 
@@ -19,7 +19,7 @@
 python arena/scripts/package_plugin.py --exe build/my-bot.exe --manifest plugin/manifest.json --readme plugin/README.md --assets-root plugin --out dist/my-bot-1.0.0.zip
 ```
 
-第一次导入后应能选择该版本，重复导入应显示已登记。将同一个插件分别选为 A 和 B，以种子 `12345` 运行一组两局，核对 `result.json` 中的两个换边状态、已执行步数与 `faults`。亦可按 [主程序文档](README.md#构建与测试) 使用 `Arena.exe --smoke PLUGIN.zip DATA`。自对弈是接入验证，真实竞赛表现应使用实际对手和赛事时限测量。
+第一次导入后应能选择该版本，重复导入应显示已登记。按 [主程序文档](README.md#构建与测试) 使用 `Arena.exe --smoke PLUGIN.zip DATA`，它以固定种子 `12345` 运行旧规则的两局换边自对弈。核对 `result.json` 的换边状态、步数和 `faults` 后，使用当前桌面规则、实际对手和赛事时限测量竞技表现。
 
 ## GPT-6.2 v3 的实际制作方法
 

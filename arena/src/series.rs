@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
-use tank_ai::{play_with_observer, Action, Observation, ResultKind};
+use tank_ai::{play_controlled, Action, Hit, MatchUpdate, Observation, Physics, ResultKind, Rules};
 
 use crate::package::{Plugin, Store};
 use crate::protocol::{Reply, Request, TICK_HZ, VERSION};
+use crate::spectator::{Observer, Update};
 use crate::worker::Worker;
 use crate::{ARENA_VERSION, ENGINE_COMMIT};
 
@@ -51,6 +52,7 @@ pub struct GameResult {
     pub applied_ticks: u32,
     pub faults: [Option<String>; 2],
     pub stderr_logs: [String; 2],
+    pub hits: Vec<Hit>,
 }
 
 #[derive(Serialize)]
@@ -145,7 +147,15 @@ pub fn run_observed(
                 seats,
                 number,
                 settings.decision_ms,
-                observe.as_mut().map(|observe| observe as &mut dyn FnMut(&Observation<'_>)),
+                Rules::LEGACY,
+                &mut |update| {
+                    if let (Some(observe), Update::Match(MatchUpdate::Frame(frame))) =
+                        (observe.as_mut(), update)
+                    {
+                        observe(frame);
+                    }
+                    Ok(())
+                },
             )
             .with_context(|| format!("prepare match {number}"))?;
             match (result.outcome, swapped) {
@@ -167,6 +177,59 @@ pub fn run_observed(
     Ok(report)
 }
 
+#[derive(Serialize)]
+pub struct DuelReport {
+    pub mode: &'static str,
+    pub arena_version: &'static str,
+    pub engine_commit: &'static str,
+    pub decision_ms: u64,
+    pub timed: bool,
+    pub physics: Physics,
+    pub game: GameResult,
+    #[serde(skip)]
+    pub directory: PathBuf,
+}
+
+pub fn run_round(
+    store: &Store,
+    data: &Path,
+    seed: u32,
+    decision_ms: u64,
+    seats: [&Plugin; 2],
+    rules: Rules,
+    observe: &mut Observer<'_>,
+) -> Result<DuelReport> {
+    ensure!(seats.iter().all(|entry| entry.manifest.protocol_version == VERSION),
+        "经典 1v1 仅支持协议 v1 的选手");
+    ensure!((10..=10_000).contains(&decision_ms), "decision budget must be 10–10000 ms");
+    let reports = data.join("matches");
+    fs::create_dir_all(&reports)?;
+    let directory = tempfile::Builder::new().prefix("duel-").tempdir_in(fs::canonicalize(reports)?)?;
+    let game = game(store, directory.path(), seed, false, seats, 1, decision_ms, rules, observe)?;
+    let mut report = DuelReport {
+        mode: "duel",
+        arena_version: ARENA_VERSION,
+        engine_commit: ENGINE_COMMIT,
+        decision_ms,
+        timed: rules.timed,
+        physics: rules.physics,
+        game,
+        directory: directory.path().to_owned(),
+    };
+    let mut output = BufWriter::new(File::create(directory.path().join("result.json"))?);
+    serde_json::to_writer_pretty(&mut output, &report)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    report.directory = directory.keep();
+    Ok(report)
+}
+
+enum GameError {
+    Protocol,
+    Observer(anyhow::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn game(
     store: &Store,
     directory: &Path,
@@ -175,7 +238,8 @@ fn game(
     seats: [&Plugin; 2],
     number: usize,
     decision_ms: u64,
-    observe: Option<&mut dyn FnMut(&Observation<'_>)>,
+    rules: Rules,
+    observe: &mut Observer<'_>,
 ) -> Result<GameResult> {
     let working = [
         store.prepare(seats[0], directory)?,
@@ -222,8 +286,9 @@ fn game(
     }
     let mut applied_ticks = 0;
     let mut normal = None;
+    let mut hits = Vec::new();
     if faults.iter().all(Option::is_none) {
-        normal = play_with_observer(seed, |observations, alive| {
+        let result = play_controlled(seed, rules, |observations, alive| {
             let tick = observations[0].tick;
             let deadline = Instant::now() + Duration::from_millis(decision_ms);
             for seat in 0..2 {
@@ -268,12 +333,26 @@ fn game(
                 }
             }
             if faults.iter().any(Option::is_some) {
-                return Err(());
+                return Err(GameError::Protocol);
             }
             applied_ticks += 1;
             Ok(actions)
-        }, observe)
-        .ok();
+        }, |update| {
+            if let MatchUpdate::Hit(hit) = &update {
+                hits.push(*hit);
+            }
+            observe(Update::Match(update)).map_err(GameError::Observer)
+        });
+        match result {
+            Ok(result) => normal = Some(result),
+            Err(GameError::Protocol) => {}
+            Err(GameError::Observer(error)) => return Err(error),
+        }
+    }
+    for (seat, fault) in faults.iter().enumerate() {
+        if let Some(message) = fault {
+            observe(Update::Fault { tick: applied_ticks, seat, message })?;
+        }
     }
 
     // Faulted workers are terminated immediately. Only normal engine conclusions
@@ -311,5 +390,6 @@ fn game(
         applied_ticks,
         faults,
         stderr_logs,
+        hits,
     })
 }

@@ -49,10 +49,18 @@ fn import_persists_versions_and_recovers_the_same_zip() -> Result<()> {
     zip(&base, &manifest("3.0.0"), b"original", &[])?;
     let (kind, old) = store.import(&base)?;
     assert_eq!(kind, Import::Installed);
+    assert_eq!(old.display_name(), "v3");
     assert_eq!(
         store.import(&base)?,
         (Import::AlreadyInstalled, old.clone())
     );
+    let renamed = temporary.path().join("doubao.ZIP");
+    fs::copy(&base, &renamed)?;
+    let (kind, alias) = store.import(&renamed)?;
+    assert_eq!(kind, Import::AlreadyInstalled);
+    assert_eq!(alias, old);
+    assert_eq!(alias.display_name(), "doubao");
+    assert_eq!(store.catalog()?.plugins[0].display_name(), "doubao");
     store.set_default(&old)?;
 
     let changed = temporary.path().join("changed.zip");

@@ -1,76 +1,91 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{FillRect, GetStockObject, SetBkColor, SetDCBrushColor, DC_BRUSH, DEFAULT_GUI_FONT, HBRUSH, HDC};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETMARGINS};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::battlefield;
-use tank_ai_arena::melee;
+use crate::sidebar::{self, Action, Area, Card, Fonts, Layout, Log, Rect, Tab, Tone};
+use crate::tournament::{self, Control, Defaults, Ledger, Mode, Recipe, Round, Session, State};
+use tank_ai_arena::melee::MAX_TANKS;
 use tank_ai_arena::package::{Catalog, Import, Plugin, Store};
 use tank_ai_arena::protocol::{TICK_HZ, VERSION};
-use tank_ai_arena::series::{self, SeriesResult, Settings, DEFAULT_BUDGET_MS};
-
-use tank_ai_arena::spectator::Frame;
 
 const IMPORT: usize = 101;
 const START: usize = 102;
-const DEFAULT_A: usize = 103;
-const OPEN: usize = 104;
-const SEAT_A: usize = 105;
-const SEAT_B: usize = 106;
 const WATCH_STATUS: usize = 107;
-const MODE: usize = 108;
-const ROSTER: usize = 109;
 const SETUP: usize = 110;
+const BUDGET: usize = 111;
+const ROUNDS: usize = 112;
 const TIMER: usize = 1;
+const HEADER: i32 = 48;
 
-enum Event {
+enum Message {
     Imported(Result<(Import, Plugin)>),
-    Progress(u32, u32, [u32; 2]),
-    Finished(Result<SeriesResult>),
-    MeleeFinished(Result<melee::Report>),
+    Tournament(tournament::Event),
+    Finished(Result<()>),
+    VideoProgress(u32),
+    VideoFinished(PathBuf, Result<()>),
+}
+
+struct Match {
+    control: Arc<Control>,
+    state: State,
+    recipe: Option<Recipe>,
+    alive: Vec<bool>,
+    scores: BTreeMap<String, u32>,
+    replay: bool,
+    exporting: bool,
 }
 
 struct Ui {
     window: HWND,
     setup: HWND,
+    import: HWND,
+    start: HWND,
+    field: HWND,
+    watch_status: HWND,
+    budget: HWND,
+    rounds: HWND,
+    fonts: Fonts,
     panel_open: bool,
-    panel_labels: [HWND; 3],
+    expanded: bool,
+    tab: Tab,
+    multiplayer: bool,
+    roster_scroll: usize,
+    dock_scroll: usize,
+    hits: Vec<(Rect, Action)>,
+    focus: Option<Action>,
+    last_seed: Option<u32>,
+    settings: Defaults,
     data: PathBuf,
     store: Store,
     catalog: Catalog,
-    seats: [HWND; 2],
-    seat_labels: [HWND; 2],
-    mode: HWND,
-    roster: HWND,
-    count_label: HWND,
-    seed: HWND,
-    count: HWND,
-    budget: HWND,
-    status: HWND,
-    details: HWND,
-    field: HWND,
-    watch_status: HWND,
-    latest_frame: Arc<Mutex<Option<Frame>>>,
-    results: HWND,
-    import: HWND,
-    start: HWND,
-    default_a: HWND,
-    open: HWND,
-    busy: bool,
-    report: Option<PathBuf>,
-    messages: Receiver<Event>,
-    sender: Sender<Event>,
+    ledger: Ledger,
+    history: Vec<Round>,
+    logs: Vec<Log>,
+    playing: Option<Match>,
+    importing: bool,
+    messages: Receiver<Message>,
+    sender: Sender<Message>,
+    _lock: File,
 }
 
 pub fn run() -> Result<()> {
@@ -94,6 +109,7 @@ pub fn run() -> Result<()> {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
         let width = (work.right - work.left).clamp(820, 1180);
         let height = (work.bottom - work.top).clamp(520, 880);
+        let mut startup_error: Option<anyhow::Error> = None;
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -106,8 +122,11 @@ pub fn run() -> Result<()> {
             null_mut(),
             null_mut(),
             instance,
-            null(),
+            (&mut startup_error as *mut Option<anyhow::Error>).cast(),
         );
+        if let Some(error) = startup_error {
+            return Err(error);
+        }
         ensure!(
             !window.is_null(),
             "open window: {}",
@@ -119,12 +138,11 @@ pub fn run() -> Result<()> {
             match GetMessageW(&mut message, null_mut(), 0, 0) {
                 -1 => return Err(std::io::Error::last_os_error()).context("read window message"),
                 0 => return Ok(()),
-                _ => {
-                    if IsDialogMessageW(window, &message) == 0 {
-                        TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
+                _ if IsDialogMessageW(window, &message) == 0 => {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
                 }
+                _ => {}
             }
         }
     }
@@ -143,15 +161,22 @@ pub fn show_error(message: &str) {
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        let ui = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui;
         match message {
             WM_CREATE => match Ui::new(window) {
-                Ok(ui) => {
-                    SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(ui)) as isize);
+                Ok(mut state) => {
+                    state.layout();
+                    SetWindowLongPtrW(
+                        window,
+                        GWLP_USERDATA,
+                        Box::into_raw(Box::new(state)) as isize,
+                    );
                     SetTimer(window, TIMER, 16, None);
                     return 0;
                 }
                 Err(error) => {
-                    show_error(&format!("{error:#}"));
+                    let create = &*(l as *const CREATESTRUCTW);
+                    *(create.lpCreateParams.cast::<Option<anyhow::Error>>()) = Some(error);
                     return -1;
                 }
             },
@@ -163,7 +188,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 FillRect(dc, &bounds, GetStockObject(DC_BRUSH) as HBRUSH);
                 return 1;
             }
-            WM_CTLCOLORSTATIC => {
+            WM_CTLCOLORSTATIC if !ui.is_null() && l as HWND == (*ui).watch_status => {
                 SetBkColor(w as HDC, battlefield::BACKGROUND);
                 SetDCBrushColor(w as HDC, battlefield::BACKGROUND);
                 return GetStockObject(DC_BRUSH) as LRESULT;
@@ -171,58 +196,113 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             WM_GETMINMAXINFO => {
                 let info = &mut *(l as *mut MINMAXINFO);
                 info.ptMinTrackSize.x = 800;
-                info.ptMinTrackSize.y = 510;
+                info.ptMinTrackSize.y = 570;
+                return 0;
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(window, &mut paint);
+                if let Some(ui) = ui.as_mut() {
+                    if ui.panel_open && paint.rcPaint.right > ui.sidebar().panel.x {
+                        ui.paint(dc);
+                    }
+                }
+                EndPaint(window, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT => {
+                if let Some(ui) = ui.as_mut().filter(|ui| ui.panel_open) {
+                    ui.paint(w as HDC);
+                }
                 return 0;
             }
             WM_SIZE => {
-                if let Some(ui) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Ui).as_ref() {
+                if let Some(ui) = ui.as_mut() {
                     ui.layout();
                 }
             }
-            WM_COMMAND => {
-                let id = w & 0xffff;
-                let notification = ((w >> 16) & 0xffff) as u32;
-                let relevant = match id {
-                    SEAT_A | SEAT_B => notification == CBN_SELCHANGE,
-                    ROSTER => notification == LBN_SELCHANGE,
-                    IMPORT | START | DEFAULT_A | OPEN | MODE | SETUP => notification == BN_CLICKED,
-                    _ => false,
-                };
-                if relevant && l != 0 {
-                    let ui = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui;
-                    if !ui.is_null() {
-                        if id == IMPORT && !(*ui).busy {
-                            // The modal dialog pumps messages, so borrow the window state only after it returns.
-                            let result = choose_zip(window);
-                            if let Some(ui) =
-                                (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui).as_mut()
-                            {
-                                match result {
-                                    Ok(Some(path)) => ui.import_zip(path),
-                                    Ok(None) => {}
-                                    Err(error) => ui.set_status(&format!("{error:#}")),
-                                }
-                            }
-                        } else {
-                            (*ui).command(id);
-                        }
+            WM_LBUTTONUP => {
+                let [x, y] = point(l);
+                let action = ui.as_ref().and_then(|ui| ui.hit(x, y));
+                if let Some(action) = action {
+                    SetFocus(window);
+                    dispatch(window, action);
+                    return 0;
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let [x, y] = point(l);
+                let mut p = POINT { x, y };
+                ScreenToClient(window, &mut p);
+                if let Some(ui) = ui.as_mut().filter(|ui| ui.panel_open) {
+                    if let Some(area) = ui.sidebar().scroll_area(p.x, p.y) {
+                        let delta = (w >> 16) as i16 as i32;
+                        ui.scroll(area, if delta > 0 { -1 } else { 1 });
+                        ui.invalidate_panel();
                         return 0;
                     }
                 }
             }
+            WM_KEYDOWN => {
+                if let Some(ui) = ui.as_mut().filter(|ui| ui.panel_open) {
+                    match w as u16 {
+                        VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN => {
+                            ui.move_focus(matches!(w as u16, VK_RIGHT | VK_DOWN));
+                            return 0;
+                        }
+                        VK_RETURN | VK_SPACE => {
+                            let action = ui.focus;
+                            if let Some(action) = action {
+                                dispatch(window, action);
+                                return 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WM_COMMAND => {
+                let id = w & 0xffff;
+                let notice = ((w >> 16) & 0xffff) as u32;
+                if l != 0 && !ui.is_null() {
+                    match (id, notice) {
+                        (IMPORT, BN_CLICKED) if !(*ui).busy() => {
+                            let result = choose_zip(window);
+                            let ui = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui;
+                            if let Some(ui) = ui.as_mut() {
+                                match result {
+                                    Ok(Some(path)) => ui.import_zip(path),
+                                    Ok(None) => {}
+                                    Err(error) => ui.error(error),
+                                }
+                            }
+                        }
+                        (SETUP, BN_CLICKED) => {
+                            (*ui).panel_open = !(*ui).panel_open;
+                            (*ui).layout();
+                        }
+                        (START, BN_CLICKED) if !(*ui).busy() => (*ui).action(Action::Start),
+                        (BUDGET | ROUNDS, EN_CHANGE) => (*ui).invalidate_panel(),
+                        _ => {}
+                    }
+                }
+            }
             WM_TIMER if w == TIMER => {
-                if let Some(ui) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui).as_mut() {
+                if let Some(ui) = ui.as_mut() {
                     ui.poll();
                 }
                 return 0;
             }
             WM_DESTROY => {
+                if let Some(playing) = ui.as_ref().and_then(|ui| ui.playing.as_ref()) {
+                    playing.control.set(State::Stopped);
+                }
                 KillTimer(window, TIMER);
                 PostQuitMessage(0);
                 return 0;
             }
             WM_NCDESTROY => {
-                let ui = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut Ui;
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 if !ui.is_null() {
                     drop(Box::from_raw(ui));
                 }
@@ -233,560 +313,1043 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
     }
 }
 
+fn dispatch(window: HWND, action: Action) {
+    unsafe {
+        if let Action::SaveReplay(index) = action {
+            let Some(state) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui).as_ref() else {
+                return;
+            };
+            if state.busy() {
+                return;
+            }
+            let recipe = state.replay_recipe(index);
+            let folder = tournament::match_folder(&state.data);
+            let result = recipe.and_then(|recipe| {
+                choose_video(window, &folder, index, recipe.seed)
+                    .map(|path| path.map(|path| (recipe, path)))
+            });
+            if let Some(state) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui).as_mut() {
+                match result {
+                    Ok(Some((recipe, path))) if !state.busy() => state.start_video(recipe, path),
+                    Err(error) => state.error(error),
+                    _ => {}
+                }
+                state.layout();
+            }
+            return;
+        }
+        if action == Action::Reset
+            && MessageBoxW(
+                window,
+                wide("确定清空胜率天梯？赛果文件和历史回放会保留。").as_ptr(),
+                wide("清空榜单").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            ) != IDYES
+        {
+            return;
+        }
+        if let Some(ui) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui).as_mut() {
+            ui.action(action);
+        }
+    }
+}
+
+fn point(value: LPARAM) -> [i32; 2] {
+    [value as i16 as i32, (value >> 16) as i16 as i32]
+}
+
 impl Ui {
     fn new(window: HWND) -> Result<Self> {
         let data = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LOCALAPPDATA")?)
             .join("TankAIArena");
         let store = Store::new(&data)?;
-        let (sender, messages) = mpsc::channel();
-        let label = |name, bounds| control(window, "STATIC", name, 0, 0, bounds);
-        let button = |name, id, bounds| control(window, "BUTTON", name, WS_TABSTOP | BS_FLAT as u32, id, bounds);
-        let combo = |id, x| {
-            control(
+        let _lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(data.join("console.lock"))
+            .context("无法锁定赛果目录。请检查是否已有赛事控制台在运行")?;
+        let mut catalog = store.catalog()?;
+        let name_warning = std::env::current_exe().ok().and_then(|path| {
+            path.parent()
+                .and_then(|folder| store.recover_archive_names(folder, &mut catalog).err())
+        });
+        let matches = tournament::match_folder(&data);
+        fs::create_dir_all(&matches)?;
+        let (mut history, skipped) = Round::history(&matches)?;
+        for round in &mut history {
+            fill_archive_names(&mut round.recipe, &catalog);
+        }
+        let mut settings: Defaults =
+            tournament::load_json(&data.join("console.json")).context("读取默认规则")?;
+        if !data.join("console.json").is_file() {
+            let defaults: Vec<_> = catalog
+                .plugins
+                .iter()
+                .filter(|plugin| catalog.is_default(plugin))
+                .collect();
+            settings.roster = if defaults.len() >= 2 {
+                defaults
+            } else {
+                catalog.plugins.iter().collect()
+            }
+            .into_iter()
+            .take(MAX_TANKS)
+            .map(|plugin| plugin.sha256.clone())
+            .collect();
+        }
+        settings.roster.retain(|digest| {
+            catalog
+                .plugins
+                .iter()
+                .any(|plugin| &plugin.sha256 == digest)
+        });
+        settings.roster.truncate(MAX_TANKS);
+        let path = matches.join("ladder.json");
+        let mut ledger: Ledger = tournament::load_json(&path).context("读取胜率天梯")?;
+        let mut dirty = !path.exists();
+        for round in &history {
+            dirty |= ledger.record(round);
+        }
+        dirty |= ledger.refresh_names(&catalog.plugins);
+        if dirty {
+            tournament::save_json(&path, &ledger).context("恢复胜率天梯")?;
+        }
+        let fonts = Fonts::new();
+        let button = |name, id| control(window, "BUTTON", name, WS_TABSTOP | BS_FLAT as u32, id);
+        let input = |value: String, id| {
+            let handle = control(
                 window,
-                "COMBOBOX",
-                "",
-                CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
+                "EDIT",
+                &value,
+                WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
                 id,
-                [x, if id == SEAT_A { 105 } else { 162 }, 298, 300],
-            )
+            );
+            unsafe {
+                SendMessageW(handle, WM_SETFONT, fonts.input() as WPARAM, 1);
+                SendMessageW(handle, EM_SETLIMITTEXT, 5, 0);
+                SendMessageW(handle, EM_SETMARGINS, 3, 7 | (7 << 16));
+            }
+            handle
         };
-        let edit = |value, bounds| {
-            control(
-                window,
-                "EDIT",
-                value,
-                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
-                0,
-                bounds,
-            )
-        };
-        let output = |bounds| {
-            control(
-                window,
-                "EDIT",
-                "",
-                WS_BORDER
-                    | WS_VSCROLL
-                    | WS_TABSTOP
-                    | ES_MULTILINE as u32
-                    | ES_AUTOVSCROLL as u32
-                    | ES_READONLY as u32,
-                0,
-                bounds,
-            )
-        };
-
-        let mut ui = Self {
-            window,
-            setup: button("选手设置", SETUP, [0; 4]),
-            panel_open: true,
-            panel_labels: [
-                label("起始种子", [0; 4]),
-                label("每步时限 ms", [0; 4]),
-                label("对局结果", [0; 4]),
-            ],
-            data,
-            store,
-            catalog: Catalog::default(),
-            seats: [combo(SEAT_A, 0), combo(SEAT_B, 0)],
-            seat_labels: [label("选手 A（蓝）", [0; 4]), label("选手 B（橙）", [0; 4])],
-            mode: control(window, "BUTTON", "同图混战 · 选择 2–10 台", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, MODE, [0; 4]),
-            roster: control(window, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_MULTIPLESEL as u32, ROSTER, [0; 4]),
-            count_label: label("种子数量", [0; 4]),
-            seed: edit("12345", [0; 4]),
-            count: edit("1", [0; 4]),
-            budget: edit(&DEFAULT_BUDGET_MS.to_string(), [0; 4]),
-            status: label("", [0; 4]),
-            details: output([0; 4]),
-            field: battlefield::create(window)?,
-            watch_status: control(window, "STATIC", "等待开赛", 0, WATCH_STATUS, [0; 4]),
-            latest_frame: Arc::default(),
-            results: output([756, 383, 298, 191]),
-            import: button("导入选手 ZIP…", IMPORT, [756, 20, 136, 30]),
-            default_a: button("将 A 设为默认版本", DEFAULT_A, [902, 20, 152, 30]),
-            start: button("开始比赛", START, [756, 260, 298, 33]),
-            open: button("赛果文件夹", OPEN, [0; 4]),
-            busy: false,
-            report: None,
-            messages,
-            sender,
-        };
+        let budget = input(settings.decision_ms.to_string(), BUDGET);
+        let rounds = input(settings.rounds.to_string(), ROUNDS);
+        let (sender, messages) = mpsc::channel();
+        let start = button("开始比赛", START);
+        let setup = button("选手设置", SETUP);
+        let import = button("导入选手 ZIP…", IMPORT);
+        let watch_status = control(window, "STATIC", "等待开赛", 0, WATCH_STATUS);
+        let field = battlefield::create(window)?;
         ensure!(
-            [
-                ui.start,
-                ui.import,
-                ui.seats[0],
-                ui.seats[1],
-                ui.count,
-                ui.seed,
-                ui.budget,
-                ui.status,
-                ui.details,
-                ui.watch_status,
-                ui.mode,
-                ui.roster,
-                ui.setup,
-                ui.results,
-                ui.default_a,
-                ui.open,
-            ]
-            .iter()
-            .all(|h| !h.is_null()),
+            [start, setup, import, watch_status, budget, rounds]
+                .iter()
+                .all(|handle| !handle.is_null()),
             "create desktop controls"
         );
-        unsafe { SendMessageW(ui.mode, BM_SETCHECK, 1, 0) };
-        ui.refresh([None, None], None)?;
+        let mut ui = Self {
+            window,
+            start,
+            setup,
+            import,
+            field,
+            watch_status,
+            budget,
+            rounds,
+            fonts,
+            panel_open: true,
+            expanded: false,
+            tab: Tab::Ladder,
+            multiplayer: false,
+            roster_scroll: 0,
+            dock_scroll: 0,
+            hits: Vec::new(),
+            focus: None,
+            last_seed: None,
+            settings,
+            data,
+            store,
+            catalog,
+            ledger,
+            history,
+            logs: Vec::new(),
+            playing: None,
+            importing: false,
+            messages,
+            sender,
+            _lock,
+        };
+        for (index, round) in ui.history.iter().enumerate() {
+            ui.logs.push(round_log(round, index, Some(index)));
+        }
+        if skipped > 0 {
+            ui.log(0, format!("{skipped} 份赛果读取失败"), Tone::Warning, None);
+        }
+        if let Some(error) = name_warning {
+            ui.log(
+                0,
+                format!("恢复 ZIP 显示名失败 · {error:#}"),
+                Tone::Warning,
+                None,
+            );
+        }
+        for warning in ui.catalog.warnings.clone() {
+            ui.log(0, format!("登记异常 · {warning}"), Tone::Warning, None);
+        }
         Ok(ui)
     }
 
-    fn command(&mut self, id: usize) {
-        let result = match id {
-            SETUP => {
-                self.panel_open = !self.panel_open;
-                self.present();
+    fn busy(&self) -> bool {
+        self.importing || self.playing.is_some()
+    }
+
+    fn allowed(&self, plugin: &Plugin) -> bool {
+        self.settings.mode != Mode::Cycle || plugin.manifest.protocol_version == VERSION
+    }
+
+    fn selected(&self) -> Vec<Plugin> {
+        self.catalog
+            .plugins
+            .iter()
+            .filter(|p| self.allowed(p) && self.settings.roster.contains(&p.sha256))
+            .cloned()
+            .collect()
+    }
+
+    fn ready(&self) -> bool {
+        let count = self.selected().len();
+        let minimum = if self.settings.mode == Mode::Cycle {
+            1
+        } else {
+            2
+        };
+        (minimum..=MAX_TANKS).contains(&count)
+    }
+
+    fn sync_parameters(&mut self, require_rounds: bool) -> Result<()> {
+        let budget = get_text(self.budget)
+            .parse()
+            .ok()
+            .filter(|n| (10..=10_000).contains(n))
+            .context("每步时限应为 10–10000 ms")?;
+        let rounds = get_text(self.rounds)
+            .parse()
+            .ok()
+            .filter(|n| (1..=100).contains(n));
+        if require_rounds {
+            ensure!(rounds.is_some(), "多局局数应为 1–100");
+        }
+        self.settings.decision_ms = budget;
+        self.settings.rounds = rounds.unwrap_or(self.settings.rounds);
+        Ok(())
+    }
+
+    fn action(&mut self, action: Action) {
+        let result = match action {
+            Action::Mode(mode) if !self.busy() => {
+                self.settings.mode = mode;
                 Ok(())
             }
-            SEAT_A | SEAT_B | ROSTER | MODE => {
-                self.present();
-                Ok(())
-            }
-            START if !self.busy => self.start_match(),
-            DEFAULT_A if !self.busy => (|| {
-                let plugin = if self.melee_mode() {
-                    self.selected_roster().into_iter().next().context("请选择要设为默认的版本")?
-                } else {
-                    self.selected(0).context("请选择选手 A")?.clone()
-                };
-                self.store.set_default(&plugin)?;
-                self.refresh(
-                    [Some(plugin.clone()), self.selected(1).cloned()],
-                    Some(&plugin),
-                )?;
-                self.set_status(&format!("已设为默认版本 · {}", plugin.label()));
-                Ok(())
-            })(),
-            OPEN => {
-                if let Some(directory) = &self.report {
-                    std::process::Command::new("explorer.exe")
-                        .arg(
-                            directory
-                                .to_string_lossy()
-                                .strip_prefix(r"\\?\")
-                                .unwrap_or(&directory.to_string_lossy()),
-                        )
-                        .spawn()
-                        .map(|_| ())
-                        .context("打开赛果文件夹")
-                } else {
-                    Ok(())
+            Action::Start => self.start_or_pause(),
+            Action::Stop => {
+                if let Some(playing) = &mut self.playing {
+                    playing.state = State::Stopped;
+                    playing.control.set(playing.state);
                 }
+                Ok(())
+            }
+            Action::Plugin(index) if !self.busy() => {
+                if let Some(plugin) = self.catalog.plugins.get(index).filter(|p| self.allowed(p)) {
+                    if let Some(position) = self
+                        .settings
+                        .roster
+                        .iter()
+                        .position(|item| item == &plugin.sha256)
+                    {
+                        self.settings.roster.remove(position);
+                    } else if self.settings.roster.len() < MAX_TANKS {
+                        self.settings.roster.push(plugin.sha256.clone());
+                    } else {
+                        self.log(0, "最多可选择 10 个参赛选手", Tone::Warning, None);
+                        self.show_feed();
+                    }
+                }
+                Ok(())
+            }
+            Action::SelectAll if !self.busy() => {
+                self.settings.roster = self
+                    .catalog
+                    .plugins
+                    .iter()
+                    .filter(|p| self.allowed(p))
+                    .take(MAX_TANKS)
+                    .map(|plugin| plugin.sha256.clone())
+                    .collect();
+                Ok(())
+            }
+            Action::SelectNone if !self.busy() => {
+                self.settings.roster.clear();
+                Ok(())
+            }
+            Action::Rules => {
+                self.expanded = !self.expanded;
+                Ok(())
+            }
+            Action::Save if !self.busy() => self.sync_parameters(true).and_then(|()| {
+                tournament::save_json(&self.data.join("console.json"), &self.settings)
+                    .context("保存默认规则和选手")?;
+                self.log(0, "已保存默认规则和选手", Tone::Blue, None);
+                self.show_feed();
+                Ok(())
+            }),
+            Action::Open => open_folder(&tournament::match_folder(&self.data)),
+            Action::Tab(tab) => {
+                if tab != self.tab {
+                    self.tab = tab;
+                    self.dock_scroll = if tab == Tab::Feed { self.dock_max() } else { 0 };
+                }
+                Ok(())
+            }
+            Action::ToggleMultiplayer => {
+                self.multiplayer = !self.multiplayer;
+                self.dock_scroll = 0;
+                Ok(())
+            }
+            Action::Reset if !self.busy() => {
+                let mut reset = self.ledger.clone();
+                reset.clear(&self.history);
+                tournament::save_json(&self.ladder_path(), &reset)
+                    .context("保存清空后的榜单")
+                    .map(|()| self.ledger = reset)
+            }
+            Action::Export => self.export(),
+            Action::Replay(index) if !self.busy() => self.replay(index),
+            Action::Scroll(area, delta) => {
+                self.scroll(area, delta);
+                Ok(())
             }
             _ => Ok(()),
         };
         if let Err(error) = result {
-            self.set_status(&format!("{error:#}"));
+            self.error(error);
         }
+        self.layout();
+    }
+
+    fn start_or_pause(&mut self) -> Result<()> {
+        if let Some(playing) = &mut self.playing {
+            playing.state = match playing.state {
+                State::Paused => State::Running,
+                State::Running => State::Paused,
+                State::Stopped => return Ok(()),
+            };
+            playing.control.set(playing.state);
+            return Ok(());
+        }
+        if self.importing || !self.ready() {
+            return Ok(());
+        }
+        self.sync_parameters(self.settings.mode == Mode::Ranked)?;
+        self.start_session(None);
+        Ok(())
+    }
+
+    fn replay(&mut self, index: usize) -> Result<()> {
+        let recipe = self.replay_recipe(index)?;
+        self.start_session(Some(recipe));
+        Ok(())
+    }
+
+    fn replay_recipe(&self, index: usize) -> Result<Recipe> {
+        let mut recipe = self
+            .history
+            .get(index)
+            .context("找不到该局赛果")?
+            .recipe
+            .clone();
+        ensure!(
+            recipe
+                .entries
+                .iter()
+                .all(|plugin| self.catalog.plugins.contains(plugin)),
+            "缺少历史对局所使用的选手版本，请重新导入对应的 ZIP"
+        );
+        fill_archive_names(&mut recipe, &self.catalog);
+        Ok(recipe)
+    }
+
+    fn start_session(&mut self, replay: Option<Recipe>) {
+        let session = Session {
+            entries: self.selected(),
+            defaults: self.settings.clone(),
+            replay,
+        };
+        let control = Arc::new(Control::new());
+        self.playing = Some(Match {
+            control: Arc::clone(&control),
+            state: State::Running,
+            recipe: None,
+            alive: Vec::new(),
+            scores: BTreeMap::new(),
+            replay: session.replay.is_some(),
+            exporting: false,
+        });
+        set_text(self.watch_status, "等待比赛开始…");
+        let (store, data, sender) = (self.store.clone(), self.data.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let result = session.run(&store, &data, &control, |event| {
+                sender
+                    .send(Message::Tournament(event))
+                    .map_err(|_| tournament::Stopped.into())
+            });
+            let _ = sender.send(Message::Finished(result));
+        });
+    }
+
+    fn start_video(&mut self, recipe: Recipe, path: PathBuf) {
+        let control = Arc::new(Control::new());
+        self.last_seed = Some(recipe.seed);
+        self.playing = Some(Match {
+            control: Arc::clone(&control),
+            state: State::Running,
+            recipe: None,
+            alive: Vec::new(),
+            scores: BTreeMap::new(),
+            replay: true,
+            exporting: true,
+        });
+        set_text(self.watch_status, "正在导出回放视频…");
+        self.log(
+            0,
+            format!("开始导出视频 · Seed {}", recipe.seed),
+            Tone::Blue,
+            None,
+        );
+        self.show_feed();
+        let (store, sender) = (self.store.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let result = crate::video::export(&store, &recipe, &path, &control, |tick| {
+                let _ = sender.send(Message::VideoProgress(tick));
+            });
+            let _ = sender.send(Message::VideoFinished(path, result));
+        });
     }
 
     fn import_zip(&mut self, path: PathBuf) {
         let (store, sender) = (self.store.clone(), self.sender.clone());
         self.panel_open = true;
-        self.set_busy(true);
-        self.set_status("正在校验并导入选手包…");
+        self.importing = true;
+        self.log(0, "正在校验并导入选手包…", Tone::Blue, None);
+        self.layout();
         thread::spawn(move || {
-            let _ = sender.send(Event::Imported(store.import(&path)));
+            let _ = sender.send(Message::Imported(store.import(&path)));
         });
-    }
-
-    fn start_match(&mut self) -> Result<()> {
-        let free_for_all = self.melee_mode();
-        let entries = if free_for_all {
-            let roster = self.selected_roster();
-            ensure!((melee::MIN_TANKS..=melee::MAX_TANKS).contains(&roster.len()), "请勾选 2–10 个选手");
-            roster
-        } else {
-            vec![
-                self.selected(0).context("请选择选手 A")?.clone(),
-                self.selected(1).context("请选择选手 B")?.clone(),
-            ]
-        };
-        let settings = Settings {
-            start_seed: get_text(self.seed).parse().context("起始种子应为 0 到 4294967295")?,
-            seed_count: if free_for_all { 1 } else {
-                get_text(self.count).parse().context("种子数量应为 1 到 100")?
-            },
-            decision_ms: get_text(self.budget).parse().context("每步时限应为 10 到 10000 ms")?,
-        };
-        ensure!((1..=100).contains(&settings.seed_count), "种子数量应为 1 到 100");
-        ensure!((10..=10_000).contains(&settings.decision_ms), "每步时限应为 10 到 10000 ms");
-        let (store, data, sender) = (self.store.clone(), self.data.clone(), self.sender.clone());
-        let latest = Arc::clone(&self.latest_frame);
-        self.report = None;
-        self.panel_open = false;
-        self.set_busy(true);
-        set_text(self.results, "");
-        set_text(self.watch_status, "等待比赛开始…");
-        let names = entries.iter().enumerate().map(|(index, entry)| {
-            let name = &entry.manifest.name;
-            if entries.iter().filter(|other| other.manifest.name == *name).count() > 1 {
-                format!("{name} #{}", index + 1)
-            } else {
-                name.clone()
-            }
-        });
-        battlefield::roster(self.field, names);
-        self.set_status("正在复核选手 ZIP 并启动比赛…");
-        thread::spawn(move || {
-            let interval = Duration::from_secs_f64(1.0 / TICK_HZ as f64);
-            let mut shown_at = Instant::now();
-            let mut publish = |frame: Frame| {
-                if frame.tick != 0 {
-                    thread::sleep(interval.saturating_sub(shown_at.elapsed()));
-                }
-                if let Ok(mut latest) = latest.lock() {
-                    *latest = Some(frame);
-                }
-                shown_at = Instant::now();
-            };
-            if free_for_all {
-                let result = melee::run(
-                    &store, &data, settings.start_seed, settings.decision_ms, entries,
-                    |obs| publish(Frame::melee(obs)),
-                );
-                let _ = sender.send(Event::MeleeFinished(result));
-            } else {
-                let [a, b] = entries.try_into().unwrap();
-                let result = series::run_observed(
-                    &store, &data, settings, a, b,
-                    |done, total, score| {
-                        let _ = sender.send(Event::Progress(done, total, [score.a_wins, score.b_wins]));
-                        if done < total {
-                            thread::sleep(Duration::from_millis(750));
-                        }
-                    },
-                    Some(&mut |game, swapped, obs| publish(Frame::capture(game, swapped, obs))),
-                );
-                let _ = sender.send(Event::Finished(result));
-            }
-        });
-        Ok(())
     }
 
     fn poll(&mut self) {
-        let frame = self.latest_frame.lock().ok().and_then(|mut latest| latest.take());
-        if let Some(frame) = frame {
-            let time = frame.tick as f64 / TICK_HZ as f64;
-            let projectiles = frame.bullets.len();
-            let status = if frame.free_for_all {
-                let living = frame.tanks.iter().filter(|tank| tank.alive).count();
-                format!("同图混战    {time:.2} 秒    存活 {living}/{}    在场炮弹 {projectiles}", frame.tanks.len())
-            } else {
-                let seats = if frame.swapped { "B / A" } else { "A / B" };
-                format!("第 {} 局    {time:.2} 秒    座位 {seats}    在场炮弹 {projectiles}", frame.game)
-            };
-            set_text(self.watch_status, &status);
-            battlefield::show(self.field, frame);
-        }
-        battlefield::animate(self.field);
-        while let Ok(event) = self.messages.try_recv() {
-            match event {
-                Event::Imported(result) => {
-                    self.set_busy(false);
+        let mut dirty = false;
+        while let Ok(message) = self.messages.try_recv() {
+            dirty |= match message {
+                Message::Imported(result) => {
+                    self.importing = false;
                     let result = result.and_then(|(kind, plugin)| {
-                        let current = [
-                            self.selected(0).cloned().or_else(|| Some(plugin.clone())),
-                            self.selected(1).cloned(),
-                        ];
-                        self.refresh(current, Some(&plugin))?;
-                        let verb = match kind {
+                        self.catalog = self.store.catalog()?;
+                        if self.ledger.refresh_names(&self.catalog.plugins) {
+                            tournament::save_json(&self.ladder_path(), &self.ledger)
+                                .context("更新天梯选手名称")?;
+                        }
+                        if self.allowed(&plugin)
+                            && self.settings.roster.len() < MAX_TANKS
+                            && !self.settings.roster.contains(&plugin.sha256)
+                        {
+                            self.settings.roster.push(plugin.sha256.clone());
+                        }
+                        let title = match kind {
                             Import::Installed => "已导入",
                             Import::AlreadyInstalled => "已登记",
                             Import::Repaired => "已修复",
                         };
-                        Ok(format!("{verb} · {}", plugin.label()))
+                        self.log(0, format!("{title} · {}", plugin.label()), Tone::Blue, None);
+                        Ok(())
                     });
-                    match result {
-                        Ok(text) => self.set_status(&text),
-                        Err(error) => {
-                            self.set_status("导入失败");
-                            set_text(self.results, &format!("导入失败\r\n{error:#}"));
-                        }
+                    if let Err(error) = result {
+                        self.error(error);
                     }
+                    true
                 }
-                Event::Progress(done, total, points) => {
-                    battlefield::scores(self.field, &points);
-                    self.set_status(&format!("已完成 {done} / {total} 局"));
+                Message::Tournament(event) => self.on_event(event),
+                Message::VideoProgress(tick) => {
+                    set_text(
+                        self.watch_status,
+                        &format!("正在导出回放视频 · {}", timecode(tick)),
+                    );
+                    false
                 }
-                Event::MeleeFinished(result) => {
+                Message::VideoFinished(path, result) => {
+                    self.playing = None;
                     match result {
-                        Ok(report) => {
-                            let scores: Vec<_> = report.entrants.iter().map(|entrant| {
-                                u32::from(report.winner == Some(entrant.number))
-                            }).collect();
-                            battlefield::scores(self.field, &scores);
-                            let summary = match (report.winner, report.end) {
-                                (Some(number), _) => format!("冠军 #{number} · {}", report.entrants[number - 1].plugin.label()),
-                                (_, melee::End::AllEliminated) => "平局 · 全员淘汰".to_owned(),
-                                (_, melee::End::TimeLimit) => "时间到 · 多台存活".to_owned(),
-                                _ => "本局无有效冠军".to_owned(),
-                            };
-                            let mut text = format!("{summary}\r\n\r\n");
-                            for entrant in &report.entrants {
-                                let outcome = if let Some(fault) = &entrant.fault {
-                                    format!("故障 · {fault}")
-                                } else if let Some(tick) = entrant.eliminated_at {
-                                    format!("淘汰于 {:.2} 秒", tick as f64 / TICK_HZ as f64)
-                                } else {
-                                    "存活".to_owned()
-                                };
-                                text.push_str(&format!("#{} {}\r\n{}\r\n", entrant.number, entrant.plugin.label(), outcome));
-                            }
-                            self.report = Some(report.directory);
-                            set_text(self.results, &text);
-                            self.set_status("混战结束，已保存赛果与日志。");
+                        Ok(()) => {
+                            set_text(self.watch_status, "回放视频已保存");
+                            let name = path
+                                .file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy();
+                            self.log(0, format!("视频已保存 · {name}"), Tone::Win, None);
+                        }
+                        Err(error) if error.is::<tournament::Stopped>() => {
+                            set_text(self.watch_status, "视频导出已停止");
+                            self.log(0, "视频导出已停止", Tone::Quiet, None);
                         }
                         Err(error) => {
-                            self.set_status("比赛未能完成");
-                            set_text(self.results, &format!("{error:#}"));
+                            set_text(self.watch_status, "视频导出失败");
+                            self.error(error);
                         }
                     }
-                    self.set_busy(false);
+                    true
                 }
-                Event::Finished(result) => {
+                Message::Finished(result) => {
+                    let replay = self.playing.take().is_some_and(|playing| playing.replay);
                     match result {
-                        Ok(report) => {
-                            let score = &report.score;
-                            battlefield::scores(self.field, &[score.a_wins, score.b_wins]);
-                            let mut text = format!(
-                                "A 胜 {}　B 胜 {}　平局 {}　无效 {}\r\n",
-                                score.a_wins, score.b_wins, score.draws, score.invalid
-                            );
-                            for (n, game) in report.games.iter().enumerate() {
-                                let outcome = match (game.outcome, game.swapped) {
-                                    (series::Outcome::Seat0, false)
-                                    | (series::Outcome::Seat1, true) => "A 胜",
-                                    (series::Outcome::Seat1, false)
-                                    | (series::Outcome::Seat0, true) => "B 胜",
-                                    (series::Outcome::Draw, _) => "平局",
-                                    (series::Outcome::Invalid, _) => "无效",
-                                };
-                                let seats = if game.swapped { "B / A" } else { "A / B" };
-                                text.push_str(&format!(
-                                    "第 {} 局　种子 {}　座位 {}　{}　{} 步\r\n",
-                                    n + 1,
-                                    game.seed,
-                                    seats,
-                                    outcome,
-                                    game.applied_ticks
-                                ));
-                                for (seat, fault) in game.faults.iter().enumerate() {
-                                    if let Some(fault) = fault {
-                                        text.push_str(&format!("  座位 {seat} · {fault}\r\n"));
-                                    }
-                                }
-                            }
-                            set_text(self.results, &text);
-                            self.report = Some(report.directory);
-                            self.set_status("比赛结束，已保存赛果与选手日志。");
+                        Ok(()) => set_text(
+                            self.watch_status,
+                            if replay {
+                                "回放结束"
+                            } else {
+                                "比赛结束"
+                            },
+                        ),
+                        Err(error) if error.is::<tournament::Stopped>() => {
+                            set_text(self.watch_status, "比赛已停止");
+                            self.log(0, "比赛已停止", Tone::Quiet, None);
                         }
                         Err(error) => {
-                            self.set_status("比赛未能完成");
-                            set_text(self.results, &format!("{error:#}"));
+                            set_text(self.watch_status, "比赛未能完成");
+                            self.error(error);
                         }
                     }
-                    self.set_busy(false);
+                    true
                 }
+            };
+        }
+        battlefield::animate(self.field);
+        if dirty {
+            self.layout();
+        }
+    }
+
+    fn on_event(&mut self, event: tournament::Event) -> bool {
+        match event {
+            tournament::Event::Started { recipe, replay } => {
+                self.last_seed = Some(recipe.seed);
+                let text = if replay {
+                    "回放".to_owned()
+                } else {
+                    format!("第 {} 局开赛", self.history.len() + 1)
+                };
+                self.push_log(Log {
+                    time: timecode(0),
+                    text,
+                    tone: Tone::Blue,
+                    replay: None,
+                    seed: Some(recipe.seed),
+                });
+                battlefield::roster(
+                    self.field,
+                    (0..recipe.entries.len()).map(|index| recipe.name_at(index)),
+                );
+                if let Some(playing) = &mut self.playing {
+                    playing.alive = vec![true; recipe.entries.len()];
+                    playing.recipe = Some(recipe);
+                }
+                self.show_scores();
+                true
+            }
+            tournament::Event::Frame(frame) => {
+                let time = frame.tick as f64 / TICK_HZ as f64;
+                let projectiles = frame.bullets.len();
+                let status = if frame.free_for_all {
+                    let living = frame.tanks.iter().filter(|tank| tank.alive).count();
+                    format!(
+                        "同图混战    {time:.2} 秒    存活 {living}/{}    在场炮弹 {projectiles}",
+                        frame.tanks.len()
+                    )
+                } else {
+                    let seats = if frame.swapped { "B / A" } else { "A / B" };
+                    format!(
+                        "第 {} 局    {time:.2} 秒    座位 {seats}    在场炮弹 {projectiles}",
+                        frame.game
+                    )
+                };
+                set_text(self.watch_status, &status);
+                let changed = self.playing.as_mut().is_some_and(|playing| {
+                    let alive: Vec<_> = frame.tanks.iter().map(|tank| tank.alive).collect();
+                    let changed = alive != playing.alive;
+                    playing.alive = alive;
+                    changed
+                });
+                battlefield::show(self.field, frame);
+                changed
+            }
+            tournament::Event::Hit(hit) => {
+                let owner = self.name(hit.owner);
+                if hit.owner == hit.victim {
+                    self.log(hit.tick, format!("{owner} 自爆"), Tone::Suicide, None);
+                } else {
+                    self.log(
+                        hit.tick,
+                        format!("{owner} 击杀 {}", self.name(hit.victim)),
+                        Tone::Kill,
+                        None,
+                    );
+                }
+                true
+            }
+            tournament::Event::Fault {
+                tick,
+                seat,
+                message,
+            } => {
+                let label = if message.contains("deadline") || message.contains("timeout") {
+                    "响应超时"
+                } else {
+                    "选手异常"
+                };
+                self.log(
+                    tick,
+                    format!("{label} · {} · {message}", self.name(seat)),
+                    Tone::Warning,
+                    None,
+                );
+                if let Some(alive) = self
+                    .playing
+                    .as_mut()
+                    .and_then(|playing| playing.alive.get_mut(seat))
+                {
+                    *alive = false;
+                }
+                true
+            }
+            tournament::Event::Completed { round, replay } => {
+                if round.time_limit {
+                    self.log(round.tick, "对局达到历史时限", Tone::Warning, None);
+                }
+                if replay {
+                    let mut log = round_log(&round, 0, None);
+                    log.text = format!("回放结算 · {}", outcome(&round));
+                    self.push_log(log);
+                } else {
+                    let index = self.history.len();
+                    self.push_log(round_log(&round, index, Some(index)));
+                    if let Some(winner) =
+                        round.winner.and_then(|seat| round.recipe.entries.get(seat))
+                    {
+                        if let Some(playing) = &mut self.playing {
+                            *playing.scores.entry(winner.sha256.clone()).or_default() += 1;
+                        }
+                    }
+                    self.ledger.record(&round);
+                    self.history.push(round);
+                    if let Err(error) = tournament::save_json(&self.ladder_path(), &self.ledger)
+                        .context("同步胜率天梯")
+                    {
+                        self.error(error);
+                    }
+                }
+                self.show_scores();
+                true
             }
         }
     }
 
-    fn refresh(&mut self, previous: [Option<Plugin>; 2], fallback: Option<&Plugin>) -> Result<()> {
-        let roster = self.selected_roster();
-        self.catalog = self.store.catalog()?;
-        unsafe { SendMessageW(self.roster, LB_RESETCONTENT, 0, 0) };
-        for (index, plugin) in self.catalog.plugins.iter().enumerate() {
-            let name = wide(&format!("{}  [{}]", plugin.label(), plugin.manifest.id));
-            unsafe {
-                SendMessageW(self.roster, LB_ADDSTRING, 0, name.as_ptr() as LPARAM);
-                if roster.contains(plugin) || (roster.is_empty() && fallback == Some(plugin)) {
-                    SendMessageW(self.roster, LB_SETSEL, 1, index as LPARAM);
-                }
+    fn show_scores(&self) {
+        if let Some(playing) = &self.playing {
+            if let Some(recipe) = &playing.recipe {
+                let scores: Vec<_> = recipe
+                    .entries
+                    .iter()
+                    .map(|p| playing.scores.get(&p.sha256).copied().unwrap_or(0))
+                    .collect();
+                battlefield::scores(self.field, &scores);
             }
         }
-        for (seat, combo) in self.seats.into_iter().enumerate() {
-            unsafe {
-                SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-            }
-            for plugin in &self.catalog.plugins {
-                let default = if self.catalog.is_default(plugin) {
-                    "　[默认]"
-                } else {
-                    ""
-                };
-                let name = wide(&format!(
-                    "{}   ({}){default}",
-                    plugin.label(),
-                    plugin.manifest.id
-                ));
-                unsafe {
-                    SendMessageW(combo, CB_ADDSTRING, 0, name.as_ptr() as LPARAM);
-                }
-            }
-            let index = previous[seat]
-                .as_ref()
-                .or(fallback)
-                .and_then(|p| self.catalog.plugins.iter().position(|item| item == p))
-                .or_else(|| {
-                    let defaults = self
-                        .catalog
-                        .plugins
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| self.catalog.is_default(p));
-                    defaults
-                        .clone()
-                        .nth(seat)
-                        .or_else(|| defaults.clone().next())
-                        .map(|(i, _)| i)
-                });
-            if let Some(index) = index {
-                unsafe {
-                    SendMessageW(combo, CB_SETCURSEL, index, 0);
-                }
-            }
-        }
-        let message = if self.catalog.plugins.is_empty() {
-            "导入选手 ZIP 后即可选择双方。单个选手也可以自对弈。".to_owned()
-        } else {
-            format!(
-                "已登记 {} 个选手版本。",
-                self.catalog.plugins.len()
-            )
-        };
-        self.set_status(&message);
-        self.present();
+    }
+
+    fn name(&self, seat: usize) -> String {
+        self.playing
+            .as_ref()
+            .and_then(|p| p.recipe.as_ref())
+            .map(|recipe| recipe.name_at(seat))
+            .unwrap_or_else(|| format!("选手 {}", seat + 1))
+    }
+
+    fn export(&mut self) -> Result<()> {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let path = tournament::match_folder(&self.data).join(format!("ladder-{timestamp}.csv"));
+        self.ledger.export(&path).context("导出胜率天梯")?;
+        self.log(
+            0,
+            format!("已导出 · ladder-{timestamp}.csv"),
+            Tone::Blue,
+            None,
+        );
+        self.show_feed();
         Ok(())
     }
 
-    fn selected(&self, side: usize) -> Option<&Plugin> {
-        let index = unsafe { SendMessageW(self.seats[side], CB_GETCURSEL, 0, 0) };
-        self.catalog.plugins.get(usize::try_from(index).ok()?)
+    fn ladder_path(&self) -> PathBuf {
+        tournament::match_folder(&self.data).join("ladder.json")
     }
 
-    fn melee_mode(&self) -> bool {
-        unsafe { SendMessageW(self.mode, BM_GETCHECK, 0, 0) != 0 }
+    fn error(&mut self, error: anyhow::Error) {
+        self.log(0, format!("{error:#}"), Tone::Warning, None);
+        self.show_feed();
     }
 
-    fn selected_roster(&self) -> Vec<Plugin> {
-        self.catalog.plugins.iter().enumerate()
-            .filter(|(index, _)| unsafe { SendMessageW(self.roster, LB_GETSEL, *index, 0) > 0 })
-            .map(|(_, plugin)| plugin.clone()).collect()
+    fn log(&mut self, tick: u32, text: impl Into<String>, tone: Tone, replay: Option<usize>) {
+        self.push_log(Log {
+            time: timecode(tick),
+            text: text.into(),
+            tone,
+            replay,
+            seed: None,
+        });
     }
 
-    fn present(&self) {
-        let melee_mode = self.melee_mode();
-        let info = |side| {
-            self.selected(side)
-                .map(|p| {
-                    format!(
-                        "{} · 协议 {} · {} · 已登记\r\nSHA-256 {}",
-                        p.label(),
-                        p.manifest.protocol_version,
-                        p.manifest.platform,
-                        p.sha256
-                    )
-                })
-                .unwrap_or_else(|| "待选择".to_owned())
-        };
-        let roster = self.selected_roster();
-        let mut text = if melee_mode {
-            let names = roster.iter().enumerate().map(|(seat, plugin)| format!("#{} {}", seat + 1, plugin.label()))
-                .collect::<Vec<_>>().join("   |   ");
-            format!("同图混战 · 已选 {} / {}\r\n{}", roster.len(), melee::MAX_TANKS, names)
-        } else {
-            format!("A　{}\r\nB　{}", info(0), info(1))
-        };
-        for warning in &self.catalog.warnings {
-            text.push_str(&format!("\r\n登记异常 · {warning}"));
+    fn push_log(&mut self, log: Log) {
+        self.logs.push(log);
+        if self.tab == Tab::Feed {
+            self.dock_scroll = self.dock_max();
         }
-        set_text(self.details, &text);
-        let ready = if melee_mode {
-            (melee::MIN_TANKS..=melee::MAX_TANKS).contains(&roster.len())
-        } else {
-            (0..2).all(|side| self.selected(side).is_some_and(|p| p.manifest.protocol_version == VERSION))
-        };
-        enable(self.start, !self.busy && ready);
-        set_text(self.default_a, if melee_mode { "将所选版本设为默认" } else { "将 A 设为默认版本" });
-        enable(self.default_a, !self.busy && if melee_mode { roster.len() == 1 } else { self.selected(0).is_some() });
-        enable(self.import, !self.busy);
-        enable(self.open, !self.busy && self.report.is_some());
-        self.layout();
     }
 
-    fn layout(&self) {
-        const HEADER: i32 = 48;
-        const PANEL: i32 = 328;
+    fn show_feed(&mut self) {
+        self.tab = Tab::Feed;
+        self.dock_scroll = self.dock_max();
+    }
+
+    fn sidebar(&self) -> Layout {
         let mut bounds = RECT::default();
-        unsafe { GetClientRect(self.window, &mut bounds); }
-        let field_width = if self.panel_open { bounds.right - PANEL } else { bounds.right };
-        let mode = self.melee_mode();
-        let place = |window, x, y, w: i32, h: i32| unsafe {
-            MoveWindow(window, x, y, w.max(1), h.max(1), 1);
-        };
-        let panel = |window, x, y, w, h, applies| unsafe {
-            let visible = self.panel_open && applies;
-            if visible { place(window, field_width + x, y + HEADER, w, h); }
-            ShowWindow(window, if visible { SW_SHOW } else { SW_HIDE });
-        };
-
-        place(self.field, 0, HEADER, field_width, bounds.bottom - HEADER);
-        place(self.import, 14, 9, 124, 30);
-        place(self.setup, 146, 9, 92, 30);
-        place(self.start, 246, 9, 102, 30);
-        place(self.watch_status, 367, 16, bounds.right - 381, 22);
-
-        panel(self.mode, 10, 0, 305, 24, true);
-        panel(self.roster, 10, 28, 304, 158, mode);
-        for side in 0..2 {
-            let y = 33 + side as i32 * 56;
-            panel(self.seat_labels[side], 10, y, 146, 18, !mode);
-            panel(self.seats[side], 10, y + 20, 304, 260, !mode);
+        unsafe {
+            GetClientRect(self.window, &mut bounds);
         }
-        panel(self.panel_labels[0], 10, 195, 88, 20, true);
-        panel(self.seed, 10, 216, 94, 24, true);
-        panel(self.count_label, 112, 195, 88, 20, !mode);
-        panel(self.count, 112, 216, 94, 24, !mode);
-        panel(self.panel_labels[1], 214, 195, 96, 20, true);
-        panel(self.budget, 214, 216, 100, 24, true);
-        panel(self.default_a, 10, 251, 152, 28, true);
-        panel(self.open, 172, 251, 142, 28, true);
-        panel(self.status, 10, 289, 304, 35, true);
-        panel(self.details, 10, 328, 304, 53, true);
-        panel(self.panel_labels[2], 10, 390, 300, 18, bounds.bottom > 520);
-        panel(self.results, 10, 411, 304, bounds.bottom - HEADER - 424, bounds.bottom > 520);
-        set_text(self.setup, if self.panel_open { "收起设置" } else { "选手设置" });
+        Layout::new(
+            Rect::new(
+                bounds.right - sidebar::WIDTH,
+                HEADER,
+                sidebar::WIDTH,
+                (bounds.bottom - HEADER).max(1),
+            ),
+            self.catalog.plugins.len(),
+            self.expanded,
+            self.tab,
+        )
     }
 
-    fn set_busy(&mut self, busy: bool) {
-        self.busy = busy;
-        for control in [
-            self.seats[0],
-            self.seats[1],
-            self.seed,
-            self.count,
-            self.budget,
-            self.roster,
-            self.mode,
-        ] {
-            enable(control, !busy);
+    fn layout(&mut self) {
+        let panel = self.sidebar();
+        let width = if self.panel_open {
+            panel.panel.x
+        } else {
+            panel.panel.right()
+        };
+        place(self.field, Rect::new(0, HEADER, width, panel.panel.h));
+        place(self.import, Rect::new(14, 9, 124, 30));
+        place(self.setup, Rect::new(146, 9, 92, 30));
+        place(self.start, Rect::new(246, 9, 102, 30));
+        place(
+            self.watch_status,
+            Rect::new(367, 16, panel.panel.right() - 381, 22),
+        );
+        set_text(
+            self.setup,
+            if self.panel_open {
+                "收起设置"
+            } else {
+                "选手设置"
+            },
+        );
+        for (handle, rect) in [(self.budget, panel.budget), (self.rounds, panel.rounds)] {
+            if self.panel_open && self.expanded {
+                place(handle, rect);
+            }
+            unsafe {
+                ShowWindow(
+                    handle,
+                    if self.panel_open && self.expanded {
+                        SW_SHOW
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            enable(handle, !self.busy());
         }
-        self.present();
+        enable(self.start, !self.busy() && self.ready());
+        enable(self.import, !self.busy());
+        self.roster_scroll = self.roster_scroll.min(self.roster_max());
+        self.dock_scroll = self.dock_scroll.min(self.dock_max());
+        if !self.panel_open {
+            self.hits.clear();
+        }
+        self.invalidate_panel();
     }
 
-    fn set_status(&self, value: &str) {
-        set_text(self.status, value);
+    fn invalidate_panel(&self) {
+        let panel = self.sidebar().panel;
+        let bounds = RECT {
+            left: panel.x,
+            top: panel.y,
+            right: panel.right(),
+            bottom: panel.bottom(),
+        };
+        unsafe {
+            InvalidateRect(self.window, &bounds, 0);
+        }
     }
+
+    fn roster_max(&self) -> usize {
+        self.catalog
+            .plugins
+            .len()
+            .div_ceil(2)
+            .saturating_sub(sidebar::roster_per_page(self.sidebar()))
+    }
+
+    fn dock_max(&self) -> usize {
+        let size = if self.tab == Tab::Ladder {
+            if self.multiplayer {
+                self.ledger.multiplayer_ranked().len()
+            } else {
+                self.ledger.ranked().len()
+            }
+        } else {
+            self.logs.len()
+        };
+        size.saturating_sub(sidebar::entries_per_page(self.sidebar(), self.tab))
+    }
+
+    fn scroll(&mut self, area: Area, delta: i32) {
+        match area {
+            Area::Roster => {
+                self.roster_scroll = self
+                    .roster_scroll
+                    .saturating_add_signed(delta as isize)
+                    .min(self.roster_max())
+            }
+            Area::Dock => {
+                self.dock_scroll = self
+                    .dock_scroll
+                    .saturating_add_signed(delta as isize)
+                    .min(self.dock_max())
+            }
+        }
+        self.focus = None;
+    }
+
+    fn move_focus(&mut self, forward: bool) {
+        let current = self
+            .focus
+            .and_then(|wanted| self.hits.iter().position(|&(_, action)| action == wanted));
+        let n = self.hits.len();
+        if n > 0 {
+            let next = current.map_or(if forward { 0 } else { n - 1 }, |i| {
+                if forward {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                }
+            });
+            self.focus = Some(self.hits[next].1);
+            self.invalidate_panel();
+        }
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|&(_, action)| action)
+    }
+
+    fn paint(&mut self, dc: HDC) {
+        let standings = self.ledger.ranked();
+        let multiplayer = self.multiplayer.then(|| self.ledger.multiplayer_ranked());
+        let picked = self.selected();
+        let cards: Vec<_> = self
+            .catalog
+            .plugins
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| {
+                let selected = picked.iter().position(|p| p == plugin);
+                let active = self.playing.as_ref().and_then(|playing| {
+                    playing.recipe.as_ref().and_then(|recipe| {
+                        let mut seats = recipe
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| *p == plugin);
+                        let (first, _) = seats.next()?;
+                        let living = playing.alive.get(first).copied().unwrap_or(true)
+                            || seats.any(|(i, _)| playing.alive.get(i).copied().unwrap_or(true));
+                        Some((first, living))
+                    })
+                });
+                let name = if self
+                    .catalog
+                    .plugins
+                    .iter()
+                    .filter(|p| p.display_name() == plugin.display_name())
+                    .count()
+                    > 1
+                {
+                    plugin.label()
+                } else {
+                    plugin.display_name().to_owned()
+                };
+                let rank = standings
+                    .iter()
+                    .take(3)
+                    .position(|row| row.digest == plugin.sha256)
+                    .map(|i| i + 1);
+                Card {
+                    name,
+                    selected: selected.is_some(),
+                    playing: active.is_some(),
+                    out: active.is_some_and(|(_, alive)| !alive),
+                    allowed: self.allowed(plugin),
+                    rank,
+                    slot: active.map(|(seat, _)| seat).or(selected).unwrap_or(index),
+                }
+            })
+            .collect();
+        self.hits = sidebar::paint(
+            dc,
+            self.sidebar(),
+            &self.fonts,
+            sidebar::View {
+                mode: self.settings.mode,
+                state: self.playing.as_ref().map(|p| p.state),
+                exporting: self.playing.as_ref().is_some_and(|p| p.exporting),
+                busy: self.busy(),
+                ready: self.ready(),
+                selected: picked.len(),
+                cards: &cards,
+                expanded: self.expanded,
+                budget: &get_text(self.budget),
+                seed: self.last_seed,
+                tab: self.tab,
+                standings: multiplayer.as_deref().unwrap_or(&standings),
+                multiplayer: self.multiplayer,
+                logs: &self.logs,
+                roster_scroll: self.roster_scroll,
+                dock_scroll: self.dock_scroll,
+                focus: self.focus,
+            },
+        );
+        if self
+            .focus
+            .is_some_and(|focus| !self.hits.iter().any(|&(_, action)| action == focus))
+        {
+            self.focus = None;
+        }
+    }
+}
+
+fn timecode(tick: u32) -> String {
+    let seconds = tick / TICK_HZ;
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn outcome(round: &Round) -> String {
+    if !round.valid {
+        return "无效对局".to_owned();
+    }
+    round
+        .winner
+        .and_then(|seat| round.recipe.entries.get(seat))
+        .map_or("平局".to_owned(), |winner| {
+            format!("{} 胜", winner.display_name())
+        })
+}
+
+fn fill_archive_names(recipe: &mut Recipe, catalog: &Catalog) {
+    for plugin in &mut recipe.entries {
+        if plugin.archive_name.is_none() {
+            if let Some(installed) = catalog
+                .plugins
+                .iter()
+                .find(|installed| *installed == plugin)
+            {
+                plugin.archive_name.clone_from(&installed.archive_name);
+            }
+        }
+    }
+}
+
+fn choose_video(window: HWND, folder: &Path, index: usize, seed: u32) -> Result<Option<PathBuf>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut path = vec![0; 32_768];
+    let name = wide(&format!("Tank-AI-Arena-{}-Seed-{seed}.mp4", index + 1));
+    path[..name.len()].copy_from_slice(&name);
+    let filter = wide("MP4 视频\0*.mp4\0");
+    let extension = wide("mp4");
+    let title = wide("保存回放视频");
+    let initial: Vec<_> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        lpstrInitialDir: initial.as_ptr(),
+        lpstrDefExt: extension.as_ptr(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        ensure!(error == 0, "无法打开视频保存窗口 ({error})");
+        return Ok(None);
+    }
+    let end = path
+        .iter()
+        .position(|&c| c == 0)
+        .context("无效的保存路径")?;
+    let path = PathBuf::from(OsString::from_wide(&path[..end]));
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+        "请选择 .mp4 视频文件名"
+    );
+    Ok(Some(path))
+}
+
+fn round_log(round: &Round, index: usize, replay: Option<usize>) -> Log {
+    Log {
+        time: timecode(round.tick),
+        tone: if round.winner.is_some() {
+            Tone::Win
+        } else {
+            Tone::Quiet
+        },
+        text: format!("第 {} 局 · {}", index + 1, outcome(round)),
+        replay,
+        seed: Some(round.recipe.seed),
+    }
+}
+
+fn open_folder(path: &Path) -> Result<()> {
+    let directory = path.to_string_lossy();
+    std::process::Command::new("explorer.exe")
+        .arg(directory.strip_prefix(r"\\?\").unwrap_or(&directory))
+        .spawn()
+        .map(|_| ())
+        .context("打开赛果文件夹")
 }
 
 fn choose_zip(window: HWND) -> Result<Option<PathBuf>> {
@@ -813,38 +1376,41 @@ fn choose_zip(window: HWND) -> Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(OsString::from_wide(&path[..length]))))
 }
 
-fn wide(value: &str) -> Vec<u16> {
+pub(crate) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
-fn control(
-    parent: HWND,
-    class: &str,
-    text: &str,
-    style: u32,
-    id: usize,
-    [x, y, w, h]: [i32; 4],
-) -> HWND {
+fn control(parent: HWND, class: &str, text: &str, style: u32, id: usize) -> HWND {
     unsafe {
         let handle = CreateWindowExW(
             0,
             wide(class).as_ptr(),
             wide(text).as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
+            0,
+            0,
+            0,
+            0,
             parent,
             id as HMENU,
             null_mut(),
             null(),
         );
         if !handle.is_null() {
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            SendMessageW(handle, WM_SETFONT, font as WPARAM, 1);
+            SendMessageW(
+                handle,
+                WM_SETFONT,
+                GetStockObject(DEFAULT_GUI_FONT) as WPARAM,
+                1,
+            );
         }
         handle
+    }
+}
+
+fn place(handle: HWND, rect: Rect) {
+    unsafe {
+        MoveWindow(handle, rect.x, rect.y, rect.w.max(1), rect.h.max(1), 1);
     }
 }
 
@@ -862,6 +1428,6 @@ fn get_text(handle: HWND) -> String {
 
 fn enable(handle: HWND, enabled: bool) {
     unsafe {
-        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(handle, i32::from(enabled));
+        EnableWindow(handle, i32::from(enabled));
     }
 }
