@@ -46,16 +46,17 @@ fn run() -> Result<()> {
     while let Some(line) = protocol::read_line(&mut input, MAX_OBSERVE_BYTES)? {
         match serde_json::from_slice(&line)? {
             Incoming::Observe { tick, observation } => {
+                let view = observation.borrow();
                 ensure!(
                     tick == expected_tick
-                        && tick == observation.tick
-                        && seat == observation.seat
-                        && observation.seat < MAX_SEATS
-                        && (2..=MAX_SEATS).contains(&observation.tanks.len()),
+                        && tick == view.tick
+                        && seat == view.seat
+                        && view.seat < MAX_SEATS
+                        && (2..=MAX_SEATS).contains(&view.tanks.len()),
                     "observation tick, seat or full-field size mismatch"
                 );
                 expected_tick += 1;
-                let (throttle, turn, fire) = bot.decide(&observation.borrow()).components();
+                let (throttle, turn, fire) = bot.decide(&view).components();
                 protocol::write_reply(
                     &mut output,
                     &Reply::Action {
