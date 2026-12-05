@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 kf_engine = { path = "killfield/engine" }
+serde = { version = "1.0", features = ["derive"], optional = true }

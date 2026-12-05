@@ -1,13 +1,44 @@
 //! Standalone entry tests without editing the organizer's bot registry.
 #[path = "../src/bots/gpt_6_2.rs"]
 mod entry;
-pub use tank_ai::{Action, Bot, Observation, TankView};
+use tank_ai::{Action, Bot, Observation, melee, Physics, Rules, MatchUpdate};
 use tank_ai::{bots::Idle, tournament};
+
 #[test]
 fn smoke_tournament_finishes() {
     let s=tournament(1,12345,||Box::new(entry::Gpt62::new()),||Box::new(Idle));
     assert_eq!(s.a_wins+s.b_wins+s.draws,2);
 }
+
+#[test]
+fn compatible_ten_tank_first_decision_is_legal() {
+    let mut bot=entry::Gpt62::new();
+    let mut acted=false;
+    let rules=Rules { timed:false, physics:Physics::Compatible };
+    let result=melee::play_controlled(
+        20261206,
+        &[true;10],
+        rules,
+        |obs,actions| {
+            for action in actions.iter_mut() {
+                *action=Some(Action::IDLE);
+            }
+            let action=bot.decide(obs);
+            let (throttle,turn,_fire)=action.components();
+            assert!((-1..=1).contains(&throttle));
+            assert!((-1..=1).contains(&turn));
+            actions[obs.seat]=Some(action);
+            acted=true;
+        },
+        |update| match update {
+            MatchUpdate::Frame(frame) if frame.tick>=1 => Err(()),
+            _ => Ok(()),
+        }
+    );
+    assert_eq!(result.err(),Some(()));
+    assert!(acted);
+}
+
 #[test]
 #[ignore = "manual benchmark; cargo test --release --test gpt_6_2 benchmark -- --ignored --nocapture"]
 fn benchmark() {

@@ -1,0 +1,12 @@
+{
+  "id": "alpha-ai",
+  "name": "Alpha AI",
+  "version": "2.0.0",
+  "protocol_version": 1,
+  "platform": "windows-x86_64",
+  "entrypoint": "bot.exe",
+  "assets": [
+    "model/weights.bin",
+    "model/config.json"
+  ]
+}
