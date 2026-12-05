@@ -125,6 +125,10 @@ fn next_fire_tick(o:&Observation<'_>, enemy:&TankView, seat:usize)->Option<usize
     (tick <= SAFE_H).then_some(tick)
 }
 
+fn owner_can_be_hit(has_bounced:bool,age:i32)->bool {
+    has_bounced && age>=OWNER_GRACE
+}
+
 /// Known rounds are hard hazards. Speculative rounds are distributed across
 /// every live opponent, with total uncertainty weight capped as player count grows.
 fn threats(g:&WallGrid,o:&Observation<'_>,enemies:&[EnemyPrediction])->Forecast {
@@ -133,9 +137,7 @@ fn threats(g:&WallGrid,o:&Observation<'_>,enemies:&[EnemyPrediction])->Forecast 
     for b in o.bullets {
         if b.lifetime <= 0 { continue; }
         let age = c::BULLETLIFETIME - b.lifetime;
-        let can_hit_owner = b.has_bounced && age >= OWNER_GRACE;
-        if b.owner == o.seat && !can_hit_owner { continue; }
-
+        let own_round = b.owner == o.seat;
         let mut r=Ray {
             p:V::new(b.x,b.y),
             v:V::new(b.x_speed,b.y_speed),
@@ -143,7 +145,11 @@ fn threats(g:&WallGrid,o:&Observation<'_>,enemies:&[EnemyPrediction])->Forecast 
         };
         for i in 1..=SAFE_H.min(b.lifetime as usize) {
             r.step(g);
-            f[i].push(Threat{p:r.p,weight:1.0});
+            // A currently harmless own round can ricochet during this forecast.
+            // It becomes dangerous only once both conditions are satisfied.
+            if !own_round || owner_can_be_hit(r.bounced,age+i as i32) {
+                f[i].push(Threat{p:r.p,weight:1.0});
+            }
         }
     }
 
@@ -754,6 +760,11 @@ mod tests {
         let r=Ray::shot(Pose{p:V::default(),a:90.0},6.4);
         assert!((r.v.norm()*c::BULLETHITCHECKINTERVALS as f64-12.8).abs()<1e-9);
         assert!((r.p.x-MUZZLE).abs()<1e-9);
+    }
+    #[test] fn owner_grace_requires_ricochet_and_three_ticks() {
+        assert!(!owner_can_be_hit(false,10));
+        assert!(!owner_can_be_hit(true,2));
+        assert!(owner_can_be_hit(true,3));
     }
     #[test] fn risk_order_is_lexicographic() {
         let node=|hit_at,rank|{let mut n=Node::root(Pose::default(),0);n.hit_at=hit_at;n.rank=rank;n};
