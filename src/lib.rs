@@ -5,6 +5,8 @@ pub use arena_physics::{Physics, Rules};
 pub struct Action(u16);
 impl Action {
     pub const IDLE: Self = Self(8);
+    /// The engine's `Discrete(18)` index for this action.
+    pub fn code(&self) -> u16 { self.0 }
     pub fn components(self) -> (i8, i8, bool) {
         ((self.0 / 6) as i8 - 1, ((self.0 / 2) % 3) as i8 - 1, self.0 % 2 == 1)
     }
