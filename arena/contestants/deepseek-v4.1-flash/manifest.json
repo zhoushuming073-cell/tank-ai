@@ -1,0 +1,9 @@
+{
+  "id": "deepseek-v41-flash",
+  "name": "DeepSeek-V4.1-Flash",
+  "version": "1.1.0",
+  "protocol_version": 1,
+  "platform": "windows-x86_64",
+  "entrypoint": "bot.exe",
+  "assets": []
+}
